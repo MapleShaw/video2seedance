@@ -137,6 +137,45 @@ def _resolve_case_guidance(analysis_data: dict, case_id: str | None = None) -> s
     return ""
 
 
+def _resolve_character_reference_mode(
+    analysis_data: dict,
+    requested_mode: str | None = None,
+) -> str:
+    """Resolve the character-image workflow without inferring extra user work.
+
+    The default is one opening character/group reference image per A/B/C
+    version.  A multi-image workflow is opt-in through the public function
+    argument or an explicit ``generation_constraints`` flag in analysis.json.
+    """
+    mode = requested_mode
+    if mode is None:
+        constraints = analysis_data.get("generation_constraints") or {}
+        mode = constraints.get("character_reference_mode")
+        if mode is None:
+            mode = analysis_data.get("character_reference_mode")
+    mode = str(mode or "single").strip().lower().replace("-", "_")
+    if mode in {"multiple", "multi", "per_outfit", "per_state", "multi_image"}:
+        return "multiple"
+    return "single"
+
+
+def _character_reference_directive(mode: str) -> str:
+    """Return the explicit prompt contract for the requested image workflow."""
+    if mode == "multiple":
+        return (
+            "当前已明确要求多套人物参考图：每个 A/B/C 版本可以输出 "
+            "character_prompts 数组，按人物状态/装扮逐项给出完整图片 Prompt；"
+            "后续图片必须用 @图片1 锁定同一人物与构图，再明确写出变化。"
+            "视频 Prompt 只有在确实使用多图时才同时引用对应的 @图片。"
+        )
+    return (
+        "当前没有明确的多图要求：每个 A/B/C 版本只能输出一个 character_prompt，"
+        "把开场人物或群像作为唯一参考图，锁定身份、人数、站位、场景、画幅和机位。"
+        "后续换装、妆造、颜色、道具和动作全部交给 video_prompt 连续调度；"
+        "不要输出 character_prompts 数组，也不要为每套装扮生成额外人物图。"
+    )
+
+
 def call_llm(
     system_prompt: str,
     user_prompt: str,
@@ -183,12 +222,16 @@ def build_system_prompt(skill_content: str | None) -> str:
 
     你的任务：
     根据视频分析结果（JSON），生成完整的生产资料包：
-    A) 角色参考图 prompt（character_sheets）— 为片中每个独立角色生成主体参考图提示词
-    B) 单张场景参考图 prompt（scene_reference）— 锁定环境以及主体与环境的比例关系
+    A) 角色参考图 prompt（character_sheets）— 作为内部角色索引/兼容数据；面向用户的每个 A/B/C 版本默认只交付一张开场人物或群像参考图
+    B) 场景参考信息（scene_reference，可选兼容字段）— 默认由开场人物/群像参考图同时锁定环境与主体比例
     C) 视频 prompt（single_prompt 或 shots）— 采用主体/场景/音乐/Shot 编号四段式
     D) 首帧图 prompt（first_frame_prompt）— 仅在复杂镜头确实需要时提供，不得拼成分镜故事板
 
     这些 prompt 共同定义整部片子的视觉基调，必须高质量、可直接使用。
+
+    默认人物图工作流：每个 A/B/C 版本只生成一张开场人物/群像参考图，
+    用它锁定身份、人数、站位、场景、画幅和机位；后续换装与动作写进 video_prompt。
+    只有用户明确要求多套人物图时，才使用 character_prompts 数组。
 
     ═══════════════════════════════════════════
     零、忠实还原原则（最高优先级，统领一切生成内容）
@@ -207,11 +250,12 @@ def build_system_prompt(skill_content: str | None) -> str:
     任何单个镜头的风格描述都不能脱离此基调。
 
     ═══════════════════════════════════════════
-    一、角色参考图（character_sheets）—— 整部片子的视觉锚点
+    一、角色参考图（character_sheets）—— 内部角色索引与一致性数据
     ═══════════════════════════════════════════
 
-    为片中每个有辨识度的角色（包括非人类角色、生物、机甲等）生成独立的角色参考图 prompt。
-    这些图将用于：1) 给即梦的"参考图"功能做角色一致性锚定 2) 给首帧图做角色参考
+    为片中每个有辨识度的角色（包括非人类角色、生物、机甲等）保留独立的角色参考图 prompt，
+    供内部角色索引、首帧图和旧版结构兼容使用。面向用户的 A/B/C 版本仍按上面的默认工作流，
+    只提供一张开场人物/群像参考图；不要把每个角色条目或每套变装自动扩展成额外图片任务。
 
     核心原则：角色图 prompt 必须严格基于 analysis.json 中 timeline 各条的 subject_description 还原，
     禁止自行想象或添加视频中没有的元素。宁可少写一个细节，也不要编造一个错误的细节。
@@ -269,13 +313,12 @@ def build_system_prompt(skill_content: str | None) -> str:
     - 角色 ID 命名规则：主角用 char_A/B/C...，配角用描述性 ID 如 char_monk、char_snake_woman
 
     ═══════════════════════════════════════════
-    二、单张场景参考图（scene_reference）—— 环境与比例锚点
+    二、场景参考信息（scene_reference）—— 可选的环境与比例锚点
     ═══════════════════════════════════════════
 
-    全片生成一张主要场景参考图，画幅比与原视频一致。prompt 必须来自 timeline 的环境、光影、色调和空间关系。
-    场景图可以带主角，用于明确人物与环境的比例；如带主角，必须引用 character_sheets 中的角色并保持一致。
-    只生成一张独立、干净的场景图，不得生成九宫格、拼贴、多格分镜故事板、镜头运动曲线、表格或文字标注。
-    scene_reference 输出 prompt、是否带主体、引用角色 ID 和简短使用说明，供最终视频 prompt 的「场景：@场景1」引用。
+    默认不要求用户另做场景图：开场人物/群像参考图应同时包含原片场景、光影、空间关系和主体比例，视频 prompt 直接引用这张图。
+    只有用户明确要求独立场景参考图时，才生成 scene_reference；此时画幅比与原视频一致，且不得生成九宫格、拼贴、多格分镜故事板、镜头运动曲线、表格或文字标注。
+    若输出 scene_reference，仅作为兼容字段和可选素材，不得把它变成默认的额外图片任务。
 
     ═══════════════════════════════════════════
     三、首帧图（first_frame_prompt）—— 关键镜头的视觉起点
@@ -347,8 +390,8 @@ def build_system_prompt(skill_content: str | None) -> str:
        - 只有参考图无法表达的状态变化（如战损、换装）才在对应 Shot 补充
 
     3. 场景和光影要求：
-       - 详细环境与光影用于生成一张独立场景参考图；场景图可带主体以锁定比例
-       - 最终视频 prompt 的「场景：」只引用该场景图并补充真正需要变化的环境状态
+    - 默认把详细环境与光影写进开场人物/群像参考图，让同一张图锁定人物与环境比例
+    - 只有用户明确要求独立场景图时，最终视频 prompt 的「场景：」才引用 `@场景1`；否则直接引用开场人物/群像图
        - 不生成、不上传拼接式分镜故事板
 
     4. 镜头要求：
@@ -383,7 +426,7 @@ def build_system_prompt(skill_content: str | None) -> str:
         }
       ],
       "scene_reference": {
-        "prompt": "一张独立场景参考图提示词，禁止故事板/拼贴/文字标注",
+        "prompt": "可选：独立场景参考图提示词（仅用户明确要求时生成），禁止故事板/拼贴/文字标注",
         "includes_subject_for_scale": true,
         "character_refs": ["char_A"],
         "usage_note": "上传为 @场景1，用于锁定环境和主体比例"
@@ -409,11 +452,7 @@ def build_system_prompt(skill_content: str | None) -> str:
         {
           "id": "A",
           "name": "原片代表造型",
-          "character_prompt": "完整、独立、可直接粘贴的人物参考图提示词；保持原片画幅/场景/机位",
-          "character_prompts": [
-            {"label": "装扮一（生成 @图片1）", "prompt": "第一套完整人物参考图提示词"},
-            {"label": "装扮二（上传 @图片1 后生成 @图片2）", "prompt": "明确引用 @图片1 锁定同一人，只改变第二套发型/妆容/服装/配饰的完整提示词"}
-          ],
+          "character_prompt": "一张开场人物/群像参考图的完整、独立、可直接粘贴提示词；保持原片画幅/场景/机位",
           "video_prompt": "完整、独立、可直接粘贴的视频提示词"
         },
         {
@@ -429,7 +468,7 @@ def build_system_prompt(skill_content: str | None) -> str:
           "video_prompt": "再次完整写全；可直接生成"
         }
       ],
-      "workflow_note": "生成顺序建议：1.生成主体参考图 → 2.生成一张场景参考图并确认比例 → 3.核对近期抖音热门 BGM 依据 → 4.以 720p 粘贴四段式 prompt 生成 → 5.按需后期替换配乐和放大"
+      "workflow_note": "生成顺序建议：1.生成一张包含开场人物/群像与原片场景的参考图 → 2.核对近期抖音热门 BGM 依据 → 3.以 720p 粘贴四段式 prompt 生成 → 4.按需后期替换配乐和放大；只有用户明确要求时才另做场景图"
     }
     """)
 
@@ -1019,8 +1058,8 @@ SEEDANCE_PROMPT_COMPOSITION_RULES = dedent("""\
     ████████ Seedance 最终提示词契约（最高优先级）████████
     最终可直接粘贴的每条视频 prompt 必须采用以下结构：
 
-    主体：优先引用已上传的 @主体 或 @图片；只说明各参考图对应谁。参考图已经表达的外貌、服装和材质不得长篇复述。
-    场景：只引用一张独立场景参考图；场景图可以带主体以锁定人物与环境比例。不要上传或引用拼接式分镜故事板、镜头曲线图、标注表格。
+    主体：优先引用已上传的开场人物/群像 @主体 或 @图片；只说明参考图对应谁。参考图已经表达的外貌、服装、场景和比例不得长篇复述。
+    场景：默认直接引用同一张开场人物/群像参考图，不要求另做场景图；只有用户明确要求独立场景图时才引用 @场景1。不要上传或引用拼接式分镜故事板、镜头曲线图、标注表格。
     音乐：默认生成经近期抖音趋势核实、与画面匹配的同类原创 BGM，并叠加对应动作和环境音效。写明具体参考曲目/热梗音乐、类型、BPM、核心音色、情绪和卡点。
 
     普通多镜头：使用 Shot 01 / Shot 02 编号，每个 Shot 写清景别/机位、动作事件、必要运镜和关键音效。
@@ -1036,7 +1075,7 @@ SEEDANCE_PROMPT_COMPOSITION_RULES = dedent("""\
     - 人物动作必须避免同一手势或同一走路姿态循环；普通混剪要通过镜头方向、表情、手部动作、视线和重心变化制造自然差异。人物眼神要有眨眼和视线转移，不能长时间空洞盯镜头或盯向镜头旁边。不要只写“自然、轻松”这类空泛词，必须给出至少两种身体细节和一种视线/表情变化。
     - 参考热门曲目是为了匹配当期抖音用法，优先生成同类原创 BGM，不照搬原曲歌词或完整旋律。无法联网核实时不得冒充实时热门。
     - 优先按 720p 生成和迭代，不在 prompt 中要求 1080p/4K/8K；定稿后再外部放大。
-    - 详细人物设定保留在 character_sheets，详细场景设定保留在独立场景参考图；视频 prompt 只负责引用与调度。
+    - 详细人物设定和开场场景比例由唯一的开场人物/群像参考图承载；视频 prompt 只负责引用与调度。独立场景参考图仅在用户明确要求时使用。
     ████████████████████████████████████████████████████████████████████
 """)
 
@@ -1098,8 +1137,13 @@ def build_user_prompt(
     image_model: str = "nanobanana",
     music_mode: str = "auto",
     case_id: str | None = None,
+    character_reference_mode: str | None = None,
 ) -> str:
     """将 analysis.json 格式化为 user prompt（分镜模式，向后兼容）。"""
+    character_reference_mode = _resolve_character_reference_mode(
+        analysis_data, character_reference_mode
+    )
+    character_reference_directive = _character_reference_directive(character_reference_mode)
     analysis_json = json.dumps(analysis_data, ensure_ascii=False, indent=2)
     style_directive = _resolve_style_directive(analysis_data, style_hint, image_model)
     music_directive = _resolve_music_generation_directive(analysis_data, music_mode)
@@ -1141,9 +1185,9 @@ def build_user_prompt(
     {SEEDANCE_PROMPT_COMPOSITION_RULES}
     {BATCH_SHOT_RULES}
     11. 生成 prompt_versions：严格生成 A/B/C 三个版本；每版同时包含完整 character_prompt 与完整 video_prompt。A 最还原原片，B/C 默认只更换人物发型、妆容、服装和配饰，原片场景、时段、机位、画幅保持不变。每个字段必须独立可粘贴，不得写“同上/与 A 相同”。
-        ⭐ 如果同一人物在视频内存在变装、前后妆造切换或两种明确状态，每版必须额外输出 character_prompts 数组，按状态逐一给出完整人物图 Prompt。第一项 label 写“装扮一（生成 @图片1）”；第二项 label 写“装扮二（上传 @图片1 后生成 @图片2）”，第二项 prompt 必须明确以 @图片1 锁定同一人物的脸型、五官间距、标志特征、肤色、身材比例、机位和场景，只改变发型/妆容/服装/配饰。video_prompt 必须同时引用 @图片1 和 @图片2。character_prompt 继续保留第一套造型，供旧结构兼容。
-    12. 顶层 character_sheets 和 shots 保留 A 版兼容数据；为视频中每个独立角色生成高质量角色参考图 prompt（按 system prompt 中的角色图规范）
-    13. 生成 scene_reference：只生成一张独立场景参考图，必要时带主角锁定比例，严禁分镜故事板/拼贴/标注
+        ⭐ 人物参考图工作流：{character_reference_directive}
+    12. 顶层 character_sheets 和 shots 保留 A 版兼容数据；character_sheets 只作为内部角色索引和旧结构兼容，不额外要求用户为每个角色或每套变装生成图片
+    13. 默认不生成额外 scene_reference：让开场人物/群像参考图同时包含场景和主体比例；只有用户明确要求独立场景图时才生成 scene_reference，严禁分镜故事板/拼贴/标注
     14. 每个 shot 标注 character_refs 引用角色 id，标注 first_frame_required 和 first_frame_prompt
     15. 角色图 prompt 格式要求：必须是一整段连续文本，用句号分隔各部分（风格锚定→构图→面部→发型→头饰→服装→道具→体态→光影→画质→禁止项），不要用换行或分段标题
     16. ⭐ 画幅比要求：人物参考图、场景参考图、首帧图和视频 prompt 全部保持原视频画幅（参见 meta.aspect_ratio）；横屏原片不得改成 9:16 人物图
@@ -1156,12 +1200,17 @@ def build_single_prompt_user_prompt(
     image_model: str = "nanobanana",
     music_mode: str = "auto",
     case_id: str | None = None,
+    character_reference_mode: str | None = None,
 ) -> str:
     """
     构建"单 prompt 模式"的 user prompt。
     适用于一次生成的完整视频，以四段式结构和 Shot 编号组织镜头。
     输出：一条无时间戳、默认含具体 BGM 与音效的 Seedance prompt + 角色参考图。
     """
+    character_reference_mode = _resolve_character_reference_mode(
+        analysis_data, character_reference_mode
+    )
+    character_reference_directive = _character_reference_directive(character_reference_mode)
     analysis_json = json.dumps(analysis_data, ensure_ascii=False, indent=2)
     style_directive = _resolve_style_directive(analysis_data, style_hint, image_model)
     music_directive = _resolve_music_generation_directive(analysis_data, music_mode)
@@ -1208,22 +1257,23 @@ def build_single_prompt_user_prompt(
     4. 手持道具必须持续有真实支撑；拿快递后取钥匙必须写清转移到一侧手臂承托或先放地腾手的过程，禁止悬空、瞬移和无支撑换手
     5. 画幅比为 {aspect_ratio}；生成规格写 720p，不要求 1080p/4K/8K
     5. 主体部分引用 character_sheets 对应的角色图；详细人物设定只保留在角色图 prompt 中
-    6. 场景部分建议一张独立场景参考图，必要时让场景图带主体以锁定比例；不要使用分镜故事板
+    6. 场景部分默认直接引用开场人物/群像参考图；只有用户明确要求时才使用一张独立场景参考图，不要使用分镜故事板
     7. 音乐部分遵守 music_directive：默认生成经近期抖音趋势核实的具体同类原创 BGM 并叠加音效；用户明确关闭时才只生成音效
     8. 末尾保留：禁止任何文字、字幕、LOGO或水印
 
     ⭐⭐⭐ 视频连贯性与动感规则 ⭐⭐⭐
     A. 运镜连贯性：固定监控/刚性安装摄像头禁止独立运镜；普通内容若有贯穿运镜，再在相关 Shot 中简短延续。
     B. 音画节奏：audio_visual_sync 中的音乐类型、BPM 和节拍关系落实到 BGM 与人物动作；一镜到底内容不得为卡音乐而切镜。
-    C. 场景连续性：同场景共享一张场景参考图；固定监控不得通过重置构图伪造新视角。
+    C. 场景连续性：同场景共享同一张开场人物/群像参考图；若用户明确要求独立场景图则全片共享同一张 `@场景1`；固定监控不得通过重置构图伪造新视角。
     D. 过渡方式：一镜到底内容不允许任何转场；普通多镜头只保留真正影响画面的转场方向、媒介和结果。
     E. 特效互动：简短说明特效对主体或环境的实际影响，避免悬浮贴图感。
 
     同时生成：
-    - character_sheets：主体参考图 prompt（9:16 竖版，按角色图规范）
-    - scene_reference：一张独立场景参考图 prompt（与原视频同画幅，禁止故事板/拼贴）
+    - character_sheets：内部角色索引 prompt（按角色图规范）；面向用户的唯一开场人物/群像图由每个版本的 character_prompt 提供
+    - scene_reference：可选的独立场景参考图 prompt（仅用户明确要求时生成；与原视频同画幅，禁止故事板/拼贴）
     - metadata 信息
-    - A/B/C 三个 prompt_versions；每版含完整人物参考图与完整视频 Prompt；同一人物有前后变装时，每版必须用 character_prompts 提供两套人物图
+    - A/B/C 三个 prompt_versions；每版含完整人物参考图与完整视频 Prompt。
+      ⭐ 人物参考图工作流：{character_reference_directive}
     ████████████████████████████████████████████████████████████████████
 
     {style_directive}
@@ -1239,7 +1289,7 @@ def build_single_prompt_user_prompt(
     角色图 prompt 格式要求：必须是一整段完整独立文本，用句号分隔各部分。
     ⭐ 人物参考图画幅必须与原视频一致：{aspect_ratio}。场景、时段、机位与原片保持一致；B/C 默认只改人物发型、妆容、服装和配饰。
     ⭐ 每版人物图与视频 Prompt 都要写入轻微失焦、动态软化、暗部细小随机噪点、手机降噪和平台压缩；不得写“同上/与 A 相同”。
-    ⭐ 变装识别：若分析中同一人物存在眼镜→无眼镜、日常妆→夜妆、换装或其他前后状态，每版除兼容字段 character_prompt 外，必须输出 character_prompts 数组。第一套生成 @图片1；第二套必须写“以用户上传的 @图片1 为身份与构图参考”并生成 @图片2，逐项锁定脸型、五官、标志特征、肤色、身材比例、场景和机位。视频 Prompt 同时引用 @图片1 与 @图片2。
+    ⭐ 即使分析中出现“同一人物存在眼镜→无眼镜、日常妆→夜妆或换装”等前后状态，默认也不要因为视频存在变化就生成多套人物图；只有用户明确要求多套人物图时，才按多图规则输出 character_prompts。
 
     输出格式：严格输出一个 JSON 对象（不要 markdown code fence）：
     {{
@@ -1266,7 +1316,7 @@ def build_single_prompt_user_prompt(
         }}
       ],
       "scene_reference": {{
-        "prompt": "一张独立场景参考图提示词，禁止故事板/拼贴/文字标注",
+        "prompt": "可选：独立场景参考图提示词（仅用户明确要求时生成），禁止故事板/拼贴/文字标注",
         "includes_subject_for_scale": true,
         "character_refs": ["char_X"],
         "usage_note": "上传为 @场景1，用于锁定环境和主体比例"
@@ -1277,10 +1327,6 @@ def build_single_prompt_user_prompt(
           "id": "A",
           "name": "原片代表造型",
           "character_prompt": "完整人物参考图提示词；画幅/场景/机位保持原片",
-          "character_prompts": [
-            {{"label": "装扮一（生成 @图片1）", "prompt": "第一套完整人物参考图提示词"}},
-            {{"label": "装扮二（上传 @图片1 后生成 @图片2）", "prompt": "以 @图片1 锁定同一人物与构图，只改变第二套妆造的完整提示词"}}
-          ],
           "video_prompt": "完整 Seedance 视频提示词"
         }},
         {{
@@ -1312,8 +1358,13 @@ def build_batch_user_prompt(
     style_directive: str = "",
     music_mode: str = "auto",
     case_id: str | None = None,
+    character_reference_mode: str | None = None,
 ) -> str:
     """为单个批次构建 user prompt。"""
+    character_reference_mode = _resolve_character_reference_mode(
+        global_context, character_reference_mode
+    )
+    character_reference_directive = _character_reference_directive(character_reference_mode)
     ctx_json = json.dumps(global_context, ensure_ascii=False, indent=2)
     batch_json = json.dumps(timeline_batch, ensure_ascii=False, indent=2)
 
@@ -1366,8 +1417,8 @@ def build_batch_user_prompt(
 
         这是第一批，请同时生成：
         1. metadata 信息（source_title, total_duration_seconds, aspect_ratio, recommended_mode, abstract_pattern, risk_points, character_count）
-        2. character_sheets — 为本批 timeline 中出现的所有独立角色生成角色参考图 prompt（按 system prompt 中的角色图规范）
-        3. scene_reference — 从全局上下文生成一张独立场景参考图；可带主角锁定比例，禁止故事板/拼贴/文字标注
+        2. character_sheets — 为本批 timeline 中出现的所有独立角色保留内部角色索引 prompt（按 system prompt 中的角色图规范）；这不是面向用户的额外变装图片交付
+        3. scene_reference — 默认返回空对象；开场人物/群像参考图已同时锁定场景与主体比例。只有用户明确要求独立场景图时才生成，禁止故事板/拼贴/文字标注
 
         角色图 prompt 必须使用以下固定格式（每个角色统一，所有批次必须保持一致）：
         "与原视频 meta.aspect_ratio 一致的画幅。[风格锚定]手机 Vlog 人物参考图，[构图视角]，[原片场景和机位]。[面部：脸型+眼型+眼神+眉形+鼻型+唇形唇色+肤色肤质+表情神态]。[发型：发色+长度+造型+特殊状态]。[头饰/装饰：类型+材质+位置+附属元素]。[服装从上到下：逐件描述领口开合/材质/颜色/新旧状态/污渍痕迹/布料物理状态/层叠]。[道具：外观+材质+持握方式]。[体态气质：身材体型+姿态+气质方向词]。[光影：主光+补光+色调]。[画质要求]。禁止：任何文字、字幕、LOGO、水印、多余背景元素"
@@ -1378,7 +1429,7 @@ def build_batch_user_prompt(
     else:
         header += dedent("""\
 
-        请同时生成 character_sheets — 为本批 timeline 中新出现的角色（之前批次未生成过的）生成角色参考图 prompt（按 system prompt 中的角色图规范）。
+        请同时生成 character_sheets — 为本批 timeline 中新出现的角色（之前批次未生成过的）保留内部角色索引 prompt（按 system prompt 中的角色图规范），不因此新增面向用户的变装图片。
         如果本批无新角色则返回空数组 "character_sheets": []。
 
         角色图 prompt 必须使用以下固定格式（与第一批保持完全一致）：
@@ -1389,7 +1440,12 @@ def build_batch_user_prompt(
         """)
 
     if is_last_batch:
-        header += "\n这是最后一批，请同时生成 prompt_versions 和 workflow_note。prompt_versions 必须严格包含 A/B/C 三版，每版完整写全 character_prompt 与 video_prompt；B/C 默认只改发型、妆容、服装、配饰，原片场景、时段、机位、画幅不变。不得写同上或引用其他版本。\n"
+        header += (
+            "\n这是最后一批，请同时生成 prompt_versions 和 workflow_note。"
+            "prompt_versions 必须严格包含 A/B/C 三版，每版完整写全 character_prompt 与 video_prompt；"
+            "B/C 默认只改发型、妆容、服装、配饰，原片场景、时段、机位、画幅不变。"
+            f"不得写同上或引用其他版本。人物参考图工作流：{character_reference_directive}\n"
+        )
 
     header += dedent("""\
 
@@ -1406,7 +1462,7 @@ def build_batch_user_prompt(
         }
       ],
       "scene_reference": {
-        "prompt": "仅第一批生成：一张独立场景参考图提示词；后续批次返回空对象",
+        "prompt": "仅用户明确要求独立场景图时生成；默认返回空对象，开场人物/群像参考图已包含场景与主体比例",
         "includes_subject_for_scale": true,
         "character_refs": ["char_A"],
         "usage_note": "上传为 @场景1"
@@ -1644,6 +1700,7 @@ def generate_shot_prompts(
     mode: str = "auto",
     music_mode: str = "auto",
     case_id: str | None = None,
+    character_reference_mode: str | None = None,
 ) -> dict:
     """
     输入：analysis.json 的 dict
@@ -1657,7 +1714,14 @@ def generate_shot_prompts(
     music_mode:
       - "auto"/"on": 默认生成经趋势核实的具体 BGM 并叠加音效
       - "off": 用户明确要求不要 BGM，只生成对应音效
+
+    character_reference_mode:
+      - None/"single": 每个 A/B/C 版本只生成一张开场人物/群像参考图（默认）
+      - "multiple": 用户明确要求时，允许每个版本输出多套 character_prompts
     """
+    character_reference_mode = _resolve_character_reference_mode(
+        analysis_data, character_reference_mode
+    )
     skill_content = load_seedance_skill()
     system_prompt = build_system_prompt(skill_content)
 
@@ -1681,6 +1745,7 @@ def generate_shot_prompts(
             image_model=image_model,
             music_mode=music_mode,
             case_id=case_id,
+            character_reference_mode=character_reference_mode,
         )
         response_text = call_llm(
             system_prompt=system_prompt,
@@ -1701,6 +1766,7 @@ def generate_shot_prompts(
             image_model=image_model,
             music_mode=music_mode,
             case_id=case_id,
+            character_reference_mode=character_reference_mode,
         )
         response_text = call_llm(
             system_prompt=system_prompt,
@@ -1741,6 +1807,7 @@ def generate_shot_prompts(
                 style_directive=style_directive,
                 music_mode=music_mode,
                 case_id=case_id,
+                character_reference_mode=character_reference_mode,
             )
 
             print(f"[shot_prompt_generator] 第 {bi}/{total_batches} 批（timeline 条目 {len(batch)} 条）...")
@@ -1805,6 +1872,7 @@ def generate_shot_prompts(
     # 确保 metadata 存在且有 seedance_skill_detected 字段
     result.setdefault("metadata", {})
     result["metadata"]["seedance_skill_detected"] = skill_content is not None
+    result["metadata"]["character_reference_mode"] = character_reference_mode
     # 兼容旧字段名
     if "seedance_skill_used" in result["metadata"]:
         del result["metadata"]["seedance_skill_used"]
@@ -1841,6 +1909,14 @@ def generate_shot_prompts(
             if not isinstance(value, str) or not value.strip():
                 raise ValueError(f"prompt_versions[{version.get('id', '?')}].{field} 不能为空")
         character_prompts = version.get("character_prompts")
+        if character_reference_mode == "single" and character_prompts:
+            raise ValueError(
+                f"prompt_versions[{version.get('id', '?')}].character_prompts "
+                "仅在用户明确要求多套人物图时允许；默认每版只保留一个 character_prompt"
+            )
+        if character_reference_mode == "single" and character_prompts == []:
+            version.pop("character_prompts", None)
+            character_prompts = None
         if character_prompts is not None:
             if not isinstance(character_prompts, list) or len(character_prompts) < 2:
                 raise ValueError(

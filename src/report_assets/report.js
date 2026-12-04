@@ -10,6 +10,7 @@
   const SEGS = DOC.segments || [];
   const FRAMES = DOC.frames || {};
   const STRIP = DOC.filmstrip || [];
+  const REVISED = (DOC.revisions || []).filter((r) => r.status !== 'failed' && r.status !== 'queued');
   const DUR = DOC.stats.duration || (M && M.probe.duration) || (SEGS.length ? SEGS[SEGS.length - 1].end : 0) || 1;
 
   const $ = (s, r = document) => r.querySelector(s);
@@ -111,6 +112,8 @@
       META.pace ? `<span class="chip">节奏 ${esc(META.pace)}</span>` : '',
       probe ? `<span class="chip">${probe.has_audio ? '有声 · ' + esc(probe.audio_codec) : '无声'}</span>` : '',
       DOC.video.name ? `<span class="chip dim" title="${esc(DOC.video.src)}">${esc(DOC.video.name)}${DOC.video.proxy ? ' · 720p 代理播放' : ''}</span>` : '',
+      REVISED.length ? `<button type="button" class="chip rv-chip" data-rv-hist title="查看修改历史">已修改 ${REVISED.length} 轮 · 最近 ${esc(REVISED[REVISED.length - 1].id)}</button>` : '',
+      DOC.analysis_revised ? `<span class="chip rv-mark">分析 ${esc(DOC.analysis_revised)} 已修改</span>` : '',
     ].join('');
     const stat = (k, v, unit = '', h = '') =>
       `<div class="stat"><div class="k">${esc(k)}</div><div class="v">${v ?? '—'}${v != null && unit ? `<small>${unit}</small>` : ''}</div>${h ? `<div class="h">${esc(h)}</div>` : ''}</div>`;
@@ -128,7 +131,7 @@
     $('#sec-hero').innerHTML = `
       <div>
         <div class="hero-kicker">${esc(DOC.case_id)} · 视频案例拆解</div>
-        <h1>${esc(DOC.title)}</h1>
+        <h1>${esc(DOC.title)}<button type="button" class="btn ghost rv-entry rv-inline" data-rv="analysis" title="对分析部分提修改意见">提修改</button></h1>
         ${sum.one_sentence ? `<p class="quote">${esc(sum.one_sentence)}</p>` : ''}
         <div class="meta-row">${metaChips}</div>
       </div>
@@ -659,6 +662,13 @@
   }
 
   let promptTab = 0;
+  const rvLetter = (title) => (/版本\s*([A-Z])/.exec(title || '') || [])[1] || '';
+  const rvKind = (title) => (/参考图|人物|角色|首帧|形象/.test(title || '') ? 'image' : /视频|Seedance|I2V|即梦/i.test(title || '') ? 'video' : '');
+  const rvBlockTarget = (v, b) => {
+    const L = rvLetter(v.title);
+    const k = rvKind(b.title);
+    return L ? (k ? `${L}.${k}` : L) : 'all';
+  };
   function renderPrompts() {
     const PR = DOC.prompts;
     const sec = $('#sec-prompts');
@@ -671,6 +681,7 @@
       .replace(/^(\s*)(Shot\s*\d+\s*[|｜:：]|[^\s：:\n\d][^\s：:\n]{0,9}：)/gm, '$1<span class="lead">$2</span>')
       .replace(TS, (m) => `<mark title="违反「禁止时间戳」契约">${m}</mark>`);
     const v = PR.versions[promptTab] || PR.versions[0];
+    const vLetter = rvLetter(v.title);
     const full = v.blocks.filter((b) => !b.partial);
     const legacyNote = PR.legacy ? `
       <div class="panel prompt-legacy">这个 case 早于 A/B/C 版本规范，Prompt 从旧文件（${esc(PR.source)}）原样整理：每张卡片都是可直接粘贴的完整文本；
@@ -681,15 +692,16 @@
         <p class="dim">需要的话用 shot_prompt_generator.py 重新生成 prompts.md，会产出完整的 A/B/C 版本。</p></div>` : '';
     sec.innerHTML = head('08', '生成 Prompt', `来自 ${PR.source} · 每段可单独复制粘贴`) + legacyNote + `
       ${PR.intro ? `<div class="panel prompt-intro">${esc(PR.intro)}</div>` : ''}
-      <div class="tabs">${PR.versions.map((x, i) => `<button data-tab="${i}" class="${i === promptTab ? 'on' : ''}${x.partial ? ' partial' : ''}"><span class="k">${i + 1}</span>${esc(x.title)}</button>`).join('')}</div>
+      <div class="tabs">${PR.versions.map((x, i) => `<button data-tab="${i}" class="${i === promptTab ? 'on' : ''}${x.partial ? ' partial' : ''}"><span class="k">${i + 1}</span>${esc(x.title)}${x.blocks.some((b) => b.revised) ? '<i class="rv-dot" title="有修改"></i>' : ''}</button>`).join('')}</div>
       <div class="prompt-tabbar">
         <span class="dim">${v.source ? `出自 ${esc(v.source)} · ` : ''}${v.updated_at ? `最近更新 ${esc(v.updated_at)} · ` : ''}${v.blocks.length} 段${v.blocks.length - full.length ? `（含 ${v.blocks.length - full.length} 段局部片段）` : ''}</span>
+        <button class="btn ghost rv-entry" data-rv="${esc(vLetter || 'all')}">提修改 · ${vLetter ? `${esc(vLetter)} 版` : '全部'}</button>
         ${full.length > 1 ? '<button class="btn ghost" data-copy-all>复制本版全部</button>' : ''}
       </div>
       <div class="prompt-blocks">${v.blocks.map((b, i) => `
-        <div class="panel prompt-block${b.partial ? ' partial' : ''}">
-          <div class="prompt-head"><h4>${esc(b.title || '正文')}</h4>${b.partial ? '<span class="badge-partial" title="只替换完整版中的一部分，不能单独使用">局部片段 · 需与完整版合并</span>' : ''}<span class="count">${b.updated_at ? `更新于 ${esc(b.updated_at)} · ` : ''}${b.body.length} 字</span>
-            <button class="btn ghost" data-expand="${i}">展开</button><button class="btn primary" data-copy="${i}">复制</button></div>
+        <div class="panel prompt-block${b.partial ? ' partial' : ''}${b.revised ? ' revised' : ''}" data-block="${i}"${b.revised ? ` data-revised="${esc(b.revised)}"` : ''}>
+          <div class="prompt-head"><h4>${esc(b.title || '正文')}</h4>${b.partial ? '<span class="badge-partial" title="只替换完整版中的一部分，不能单独使用">局部片段 · 需与完整版合并</span>' : ''}${b.revised ? `<button type="button" class="rv-mark" data-rv-hist="${esc(b.revised)}" title="查看这一轮的修改说明与差异">${esc(b.revised)} 已修改</button>` : ''}<span class="count">${b.updated_at ? `更新于 ${esc(b.updated_at)} · ` : ''}${b.body.length} 字</span>
+            <button class="btn ghost rv-entry" data-rv="${esc(rvBlockTarget(v, b))}">提修改</button><button class="btn ghost" data-expand="${i}">展开</button><button class="btn primary" data-copy="${i}">复制</button></div>
           <pre class="prompt-body">${fmtBody(b.body)}</pre>
         </div>`).join('')}</div>${directions}`;
     $$('[data-tab]', sec).forEach((b) => b.addEventListener('click', () => { promptTab = Number(b.dataset.tab); renderPrompts(); }));
@@ -771,10 +783,11 @@
       const typing = /INPUT|TEXTAREA|SELECT/.test(document.activeElement?.tagName);
       if (e.key === 'Escape') {
         closeLb(); $('#keys').hidden = true;
+        closeRevise();
         if (typing) document.activeElement.blur();
         return;
       }
-      if (typing) return;
+      if (typing || e.target.closest?.('#rv, #rvDiff')) return;
       if (!$('#lightbox').hidden) {
         if (e.key === 'ArrowLeft') openLb(lbIdx - 1);
         if (e.key === 'ArrowRight') openLb(lbIdx + 1);
@@ -800,6 +813,694 @@
   }
 
   /* ---------------- boot ---------------- */
+  /* ---------------- revise: feedback → automatic second pass (only when served by src/server.py) ---------------- */
+  const RV = { on: false, tab: 'new', sel: new Set(), files: [], job: null, revs: null, timer: 0, ticker: 0, opener: null, seq: 0, busy: false, showDetail: false };
+  const RV_CASE = encodeURIComponent(DOC.case_id);
+  const RV_KEY = `vca-rv:${DOC.case_id}`;
+  const RV_MAX = { image: 20 * 1024 * 1024, video: 300 * 1024 * 1024 };
+  const RV_TEXT_MAX = 4000;
+  const RV_STATUS = { queued: '排队中', running: '修改中', analyzing: '处理中', agent_running: '修改中', done: '完成', failed: '失败' };
+  const RV_STAGE = { pending: '等待', running: '进行中', done: '完成', failed: '失败', skipped: '跳过' };
+  const RV_CLI = { agy: 'Gemini', gemini: 'Gemini', codex: 'Codex', claude: 'Claude' };
+  const RV_KIND_LABEL = { image: '人物图', video: '视频' };
+  const rvFileKind = (name) => (/\.(jpe?g|png|webp)$/i.test(name) ? 'image' : /\.(mp4|mov|webm)$/i.test(name) ? 'video' : '');
+  const rvLabel = (t) => (t === 'all' ? '全部' : t === 'analysis' ? '分析'
+    : String(t).replace(/^([A-Z])(?:\.(image|video))?$/, (_, L, k) => (k ? `${L} · ${RV_KIND_LABEL[k]}` : `${L} 版`)));
+  const rvDone = (j) => j && (j.status === 'done' || j.status === 'failed');
+  const rvMs = (v) => (typeof v === 'number' ? v * (v < 1e12 ? 1000 : 1) : Date.parse(v || ''));
+  const rvClock = (ms) => {
+    if (!(ms >= 0)) return '';
+    const s = Math.floor(ms / 1000);
+    return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')}`;
+  };
+  const rvWhen = (v) => {
+    const d = new Date(rvMs(v));
+    if (Number.isNaN(d.getTime())) return esc(String(v || ''));
+    const p = (n) => String(n).padStart(2, '0');
+    return `${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`;
+  };
+  const rvBytes = (n) => (n >= 1048576 ? `${(n / 1048576).toFixed(1)} MB` : `${Math.max(1, Math.round(n / 1024))} KB`);
+  const rvSnap = (s) => (typeof s === 'string' && /^[\w\-/]+\/$/.test(s) && !s.includes('..') && !s.startsWith('/') ? s : '');
+  const rvAsset = (p) => (typeof p === 'string' && /^[\w\-./]+$/.test(p) && !p.includes('..') && !p.startsWith('/') ? p : '');
+  const rvErr = (e) => (!e ? '' : typeof e === 'string' ? e : e.reason || e.message || JSON.stringify(e));
+
+  async function rvApi(path, opts = {}) {
+    const ctl = new AbortController();
+    const t = setTimeout(() => ctl.abort(), opts.timeout || 10000);
+    try {
+      const r = await fetch(path, { cache: 'no-store', ...opts, signal: ctl.signal });
+      const body = await r.json().catch(() => ({}));
+      if (!r.ok) throw Object.assign(new Error(body.error || `服务返回 ${r.status}`), { status: r.status });
+      return body;
+    } catch (err) {
+      if (err.name === 'AbortError') throw new Error('本地服务响应超时');
+      if (err instanceof TypeError) throw new Error('连不上本地服务');
+      throw err;
+    } finally {
+      clearTimeout(t);
+    }
+  }
+
+  function rvCatalog() {
+    const rows = [{ label: '整体', items: [['all', '全部'], ['analysis', '分析']] }];
+    ((DOC.prompts && DOC.prompts.versions) || []).forEach((v) => {
+      const L = rvLetter(v.title);
+      if (!L || rows.some((r) => r.key === L)) return;
+      const kinds = new Set(v.blocks.map((b) => rvKind(b.title)));
+      rows.push({ key: L, label: `${L} 版`, title: v.title, items: [[L, '整版'], ...['image', 'video'].filter((k) => kinds.has(k)).map((k) => [`${L}.${k}`, RV_KIND_LABEL[k]])] });
+    });
+    return rows;
+  }
+  const RV_TARGETS = new Set(rvCatalog().flatMap((r) => r.items.map(([t]) => t)));
+
+  function rvToggle(t) {
+    const s = RV.sel;
+    if (s.has(t)) { s.delete(t); return; }
+    if (t === 'all') s.clear(); else s.delete('all');
+    if (/^[A-Z]$/.test(t)) [...s].forEach((x) => { if (x.startsWith(`${t}.`)) s.delete(x); });
+    if (/^[A-Z]\./.test(t)) s.delete(t[0]);
+    s.add(t);
+  }
+
+  function rvSaveDraft() {
+    const ta = $('#rvText');
+    sessionStorage.setItem(`${RV_KEY}:draft`, JSON.stringify({ text: ta ? ta.value : '', sel: [...RV.sel] }));
+  }
+
+  function rvShell() {
+    $('#rv').innerHTML = `
+      <div class="rv-head">
+        <div class="rv-titles"><span class="rv-kicker">${esc(DOC.case_id)} · 二次优化</span><h3 id="rvTitle">修改意见</h3></div>
+        <button type="button" class="btn ghost icon" data-rv-close title="关闭 (Esc)" aria-label="关闭">×</button>
+      </div>
+      <div class="seg rv-tabs" role="tablist">
+        <button type="button" role="tab" data-rv-tab="new">提交意见</button>
+        <button type="button" role="tab" data-rv-tab="hist">修改历史<span class="n" id="rvHistN"></span></button>
+      </div>
+      <div class="rv-pane" id="rvNew" role="tabpanel">
+        <div id="rvJob"></div>
+        <form class="rv-form" id="rvForm" novalidate>
+          <fieldset class="rv-field"><legend>改哪里 <small>可多选；不选 = 全部</small></legend><div id="rvTargets"></div></fieldset>
+          <label class="rv-field"><span class="rv-legend">修改诉求 <small id="rvCount">0 / ${RV_TEXT_MAX}</small></span>
+            <textarea id="rvText" rows="6" maxlength="${RV_TEXT_MAX}" placeholder="例：B 版人物图脸太网红，换成更素一点的邻家感；视频里水花要从左侧来"></textarea></label>
+          <div class="rv-field"><span class="rv-legend">问题素材 <small>Seedance 生成的图 / 视频 · jpg png webp ≤20MB · mp4 mov webm ≤300MB</small></span>
+            <label class="rv-drop" id="rvDrop" tabindex="0"><input type="file" id="rvPick" accept=".jpg,.jpeg,.png,.webp,.mp4,.mov,.webm,image/jpeg,image/png,image/webp,video/mp4,video/quicktime,video/webm" multiple hidden>
+              <b>拖入文件</b>或<u>点击选择</u>，可粘贴截图</label>
+            <ul class="rv-files" id="rvFiles"></ul></div>
+          <div class="rv-submit"><span class="rv-msg" id="rvMsg" role="status"></span>
+            <button type="submit" class="btn primary" id="rvSend">提交修改 <kbd>⌘↵</kbd></button></div>
+        </form>
+      </div>
+      <div class="rv-pane" id="rvHist" role="tabpanel" hidden></div>`;
+    let draft = {};
+    try { draft = JSON.parse(sessionStorage.getItem(`${RV_KEY}:draft`) || '{}'); } catch { draft = {}; }
+    const ta = $('#rvText');
+    ta.value = draft.text || '';
+    (draft.sel || []).filter((t) => RV_TARGETS.has(t)).forEach((t) => RV.sel.add(t));
+    rvCountText();
+    ta.addEventListener('input', () => { rvCountText(); rvSaveDraft(); });
+    ta.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) { e.preventDefault(); rvSubmit(); }
+    });
+    ta.addEventListener('paste', (e) => {
+      const files = [...(e.clipboardData?.files || [])];
+      if (files.length) { e.preventDefault(); rvAddFiles(files); }
+    });
+    $('#rvForm').addEventListener('submit', (e) => { e.preventDefault(); rvSubmit(); });
+    $('#rvPick').addEventListener('change', (e) => { rvAddFiles([...e.target.files]); e.target.value = ''; });
+    const drop = $('#rvDrop');
+    drop.addEventListener('keydown', (e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); $('#rvPick').click(); } });
+    ['dragenter', 'dragover'].forEach((ev) => drop.addEventListener(ev, (e) => { e.preventDefault(); drop.classList.add('over'); }));
+    ['dragleave', 'drop'].forEach((ev) => drop.addEventListener(ev, () => drop.classList.remove('over')));
+    drop.addEventListener('drop', (e) => { e.preventDefault(); rvAddFiles([...(e.dataTransfer?.files || [])]); });
+    $('#rv').addEventListener('click', rvClick);
+    rvRenderTargets();
+    rvRenderFiles();
+  }
+
+  function rvCountText() {
+    const n = $('#rvText').value.length;
+    const el = $('#rvCount');
+    el.textContent = `${n} / ${RV_TEXT_MAX}`;
+    el.classList.toggle('over', n > RV_TEXT_MAX * 0.95);
+  }
+
+  function rvRenderTargets() {
+    $('#rvTargets').innerHTML = rvCatalog().map((row) => `
+      <div class="rv-trow"><span class="rv-tl"${row.title ? ` title="${esc(row.title)}"` : ''}>${esc(row.label)}</span>
+        <span class="chips">${row.items.map(([t, l]) => `<button type="button" data-rv-target="${esc(t)}" class="${RV.sel.has(t) ? 'on' : ''}" aria-pressed="${RV.sel.has(t)}">${esc(l)}</button>`).join('')}</span></div>`).join('');
+  }
+
+  function rvRenderFiles() {
+    $('#rvFiles').innerHTML = RV.files.map((f) => {
+      const pct = Math.round((f.progress || 0) * 100);
+      const state = f.error ? `<span class="rv-ferr">${esc(f.error)}</span>` : f.path ? '<span class="rv-fok">已上传</span>' : `<span class="rv-fpct">${pct}%</span>`;
+      const thumb = f.kind === 'image' ? `<img src="${esc(f.url)}" alt="">` : `<video src="${esc(f.url)}" muted preload="metadata"></video><i class="rv-play">▶</i>`;
+      return `<li class="rv-file${f.error ? ' err' : f.path ? ' ok' : ' up'}" data-fid="${f.id}">
+        <span class="rv-thumb">${thumb}</span>
+        <span class="rv-fname"><b title="${esc(f.name)}">${esc(f.name)}</b><small>${esc(f.kind === 'image' ? '图片' : '视频')} · ${rvBytes(f.size)} · ${state}</small>
+          ${f.path || f.error ? '' : `<span class="rv-bar"><i style="width:${pct}%"></i></span>`}</span>
+        <button type="button" class="btn ghost icon" data-rv-unfile="${f.id}" aria-label="移除 ${esc(f.name)}" title="移除">×</button></li>`;
+    }).join('');
+  }
+
+  function rvAddFiles(files) {
+    files.forEach((file) => {
+      const kind = rvFileKind(file.name || '') || (/^image\/(jpeg|png|webp)$/.test(file.type) ? 'image' : '');
+      const name = file.name || `截图-${Date.now()}.png`;
+      if (!kind) return rvSay(`不支持 ${name}：只接受 jpg / png / webp 图片与 mp4 / mov / webm 视频`, 'err');
+      if (file.size > RV_MAX[kind]) return rvSay(`${name} 超过 ${kind === 'image' ? '20MB' : '300MB'} 上限`, 'err');
+      const item = { id: ++RV.seq, file, name, kind, size: file.size, url: URL.createObjectURL(file), progress: 0, path: '', error: '', xhr: null };
+      RV.files.push(item);
+      rvUpload(item);
+    });
+    rvRenderFiles();
+  }
+
+  function rvUpload(item) {
+    const x = new XMLHttpRequest();
+    item.xhr = x;
+    x.open('POST', `/api/cases/${RV_CASE}/feedback-files`);
+    x.setRequestHeader('X-Filename', encodeURIComponent(item.name));
+    x.setRequestHeader('Content-Type', item.file.type || 'application/octet-stream');
+    x.upload.onprogress = (e) => {
+      if (!e.lengthComputable) return;
+      item.progress = e.loaded / e.total;
+      const li = $(`#rvFiles [data-fid="${item.id}"]`);
+      if (li) {
+        li.querySelector('.rv-bar i').style.width = `${Math.round(item.progress * 100)}%`;
+        li.querySelector('.rv-fpct').textContent = `${Math.round(item.progress * 100)}%`;
+      }
+    };
+    x.onload = () => {
+      let body = {};
+      try { body = JSON.parse(x.responseText || '{}'); } catch { body = {}; }
+      if (x.status >= 200 && x.status < 300 && rvAsset(body.file)) item.path = body.file;
+      else item.error = body.error || `上传失败（${x.status}）`;
+      item.xhr = null;
+      rvRenderFiles();
+    };
+    x.onerror = () => { item.error = '连不上本地服务'; item.xhr = null; rvRenderFiles(); };
+    x.send(item.file);
+  }
+
+  function rvRemoveFile(id) {
+    const i = RV.files.findIndex((f) => f.id === id);
+    if (i < 0) return;
+    const [f] = RV.files.splice(i, 1);
+    if (f.xhr) f.xhr.abort();
+    URL.revokeObjectURL(f.url);
+    rvRenderFiles();
+  }
+
+  const rvSay = (msg, cls = '') => { const el = $('#rvMsg'); if (el) { el.textContent = msg; el.className = `rv-msg ${cls}`; } };
+
+  function rvSyncForm() {
+    const active = RV.job && !rvDone(RV.job);
+    $('#rvSend').disabled = RV.busy || active;
+    $('#rvForm').classList.toggle('locked', Boolean(active));
+    const msg = $('#rvMsg');
+    if (active) rvSay('这一轮还在修改中，完成后可以继续提下一轮');
+    else if (msg.dataset.lock) rvSay('');
+    msg.dataset.lock = active ? '1' : '';
+  }
+
+  async function rvRetry(btn) {
+    btn.disabled = true;
+    try {
+      await rvApi(`/api/jobs/${encodeURIComponent(RV.job.id)}/retry`, { method: 'POST' });
+      RV.job = { ...RV.job, status: 'queued', error: null, stages: (RV.job.stages || []).map((s) => ({ ...s, status: 'pending', note: '' })) };
+      RV.showDetail = false;
+      rvRenderJob();
+      rvLoadRevs();
+      rvPoll();
+    } catch (err) {
+      btn.disabled = false;
+      toast(err.status === 409 ? '已有修改任务在跑，等它完成后再重试' : `重试失败：${err.message}`);
+    }
+  }
+
+  async function rvSubmit() {
+    if (RV.busy || (RV.job && !rvDone(RV.job))) return;
+    const ta = $('#rvText');
+    const text = ta.value.trim();
+    if (!text) { rvSay('先写下要怎么改', 'err'); ta.focus(); return; }
+    if (text.length > RV_TEXT_MAX) { rvSay(`意见最多 ${RV_TEXT_MAX} 字`, 'err'); return; }
+    if (RV.files.some((f) => !f.path && !f.error)) { rvSay('附件还在上传，稍等片刻再提交', 'err'); return; }
+    const body = { text, targets: RV.sel.size ? [...RV.sel] : ['all'], files: RV.files.filter((f) => f.path).map((f) => f.path) };
+    RV.busy = true;
+    rvSyncForm();
+    rvSay('提交中…');
+    try {
+      const r = await rvApi(`/api/cases/${RV_CASE}/revisions`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+      RV.job = r.job;
+      sessionStorage.setItem(`${RV_KEY}:job`, JSON.stringify({ job: r.job.id, rev: r.revision && r.revision.id }));
+      ta.value = '';
+      RV.files.forEach((f) => URL.revokeObjectURL(f.url));
+      RV.files = [];
+      RV.sel.clear();
+      sessionStorage.removeItem(`${RV_KEY}:draft`);
+      rvCountText();
+      rvRenderTargets();
+      rvRenderFiles();
+      rvSay('');
+      rvRenderJob();
+      rvLoadRevs();
+      rvPoll();
+    } catch (err) {
+      rvSay(err.status === 409 ? '已有修改任务在跑，等它完成后再提交' : `提交失败：${err.message}`, 'err');
+    } finally {
+      RV.busy = false;
+      rvSyncForm();
+    }
+  }
+
+  async function rvPoll() {
+    clearTimeout(RV.timer);
+    if (!RV.job || rvDone(RV.job)) return;
+    try {
+      const j = await rvApi(`/api/jobs/${encodeURIComponent(RV.job.id)}`);
+      RV.job = j.job || j;
+      RV.offline = false;
+    } catch (err) {
+      if (err.status === 404) { RV.job = null; sessionStorage.removeItem(`${RV_KEY}:job`); rvRenderJob(); return; }
+      RV.offline = err.message;
+    }
+    rvRenderJob();
+    if (RV.job && RV.job.status === 'done') return rvFinished();
+    if (RV.job && RV.job.status === 'failed') { rvLoadRevs(); return; }
+    RV.timer = setTimeout(rvPoll, RV.offline ? 5000 : 1500);
+  }
+
+  function rvFinished() {
+    const rev = RV.job.revision_id || '';
+    sessionStorage.setItem(`${RV_KEY}:focus`, rev);
+    sessionStorage.removeItem(`${RV_KEY}:job`);
+    toast(`${rev} 已生成新版本`);
+    if ($('#rvText').value.trim() || RV.files.length) return;
+    setTimeout(() => location.reload(), 1600);
+  }
+
+  function rvStageCli(j) {
+    const st = (j.stages || []).find((s) => s.key === 'revise') || {};
+    const att = (st.attempts || []).filter((a) => a.status === 'running').pop() || (st.attempts || []).slice(-1)[0];
+    if (att && att.cli) return RV_CLI[att.cli] || att.cli;
+    const m = /Gemini|Codex|Claude/i.exec(st.note || '');
+    return m ? m[0][0].toUpperCase() + m[0].slice(1).toLowerCase() : RV_CLI[j.agent_cli] || '';
+  }
+
+  function rvJobHtml(j) {
+    const stages = (j.stages || []).filter((s) => s && s.key);
+    const run = !rvDone(j);
+    const t0 = rvMs(j.started_at) || Math.min(...stages.map((s) => rvMs(s.started_at)).filter((x) => x > 0), Infinity);
+    const t1 = run ? 0 : Math.max(...stages.map((s) => rvMs(s.ended_at)).filter((x) => x > 0), rvMs(j.updated_at) || 0);
+    const start = Number.isFinite(t0) ? t0 : rvMs(j.created_at);
+    const cur = stages.find((s) => s.status === 'running');
+    const cli = rvStageCli(j);
+    const last = (j.log || []).slice(-1)[0];
+    const err = j.error || {};
+    const failed = stages.find((s) => s.status === 'failed');
+    const attempts = ((stages.find((s) => s.key === 'revise') || {}).attempts || []);
+    const steps = `<ol class="rv-steps">${stages.map((s, i) => {
+      const st = RV_STAGE[s.status] ? s.status : 'pending';
+      const a = rvMs(s.started_at);
+      const b = rvMs(s.ended_at);
+      const tm = st === 'running' && a ? `<span data-t0="${a}">${rvClock(Date.now() - a)}</span>` : b && a ? rvClock(b - a) : '';
+      return `<li class="${st}"><i>${st === 'done' ? '✓' : st === 'failed' ? '!' : i + 1}</i><b>${esc(s.label || s.key)}</b><small>${[tm, st !== 'pending' && s.note ? esc(s.note) : ''].filter(Boolean).join(' · ') || RV_STAGE[st]}</small></li>`;
+    }).join('')}</ol>`;
+    const doing = j.status === 'queued' ? '排队中，等待前面的任务完成' : j.step || (cur && (cur.label || cur.key)) || '处理中';
+    const now = run ? `<div class="rv-now">${cli && !doing.includes(cli) ? `<span class="rv-cli">${esc(cli)}</span>` : ''}<b>${esc(doing)}</b>
+      ${start ? `<span class="dim">· 已 <span data-t0="${start}">${rvClock(Date.now() - start)}</span></span>` : ''}</div>
+      ${last ? `<code class="rv-log" title="${esc(last)}">${esc(last)}</code>` : ''}
+      ${RV.offline ? `<p class="rv-msg err">${esc(RV.offline)}，稍后自动重试</p>` : ''}` : '';
+    const fail = j.status === 'failed' ? `<div class="rv-err" role="alert">
+      <b>${esc(err.reason || rvErr(j.error) || '修改失败')}</b>${failed ? `<span class="dim rv-where">在「${esc(failed.label || failed.key)}」阶段失败</span>` : ''}
+      ${err.hint ? `<p>${esc(err.hint)}</p>` : ''}
+      ${attempts.length ? `<ul class="rv-atts">${attempts.map((a) => `<li class="${esc(a.status)}"><b>${esc(RV_CLI[a.cli] || a.cli)}</b><span>${esc(a.status === 'ok' ? '成功' : a.status === 'failed' ? '失败' : a.status === 'skipped' ? '跳过' : '进行中')}</span><em title="${esc(a.reason || '')}">${esc(a.reason || '')}</em></li>`).join('')}</ul>` : ''}
+      ${err.detail && RV.showDetail ? `<pre class="rv-pre">${esc(err.detail)}</pre>` : ''}
+      <div class="rv-btns"><button type="button" class="btn primary" data-rv-retry>重试 ${esc(j.revision_id || '')}</button>${err.detail ? `<button type="button" class="btn ghost" data-rv-detail>${RV.showDetail ? '收起详情' : '详细信息'}</button>` : ''}<button type="button" class="btn ghost" data-rv-dismiss>关闭</button></div>
+      <p class="dim rv-note">失败时文件已从快照还原；重试会从修改前的状态重新执行这一轮。</p></div>` : '';
+    const ok = j.status === 'done' ? `<div class="rv-ok"><b>已生成新版本 ${esc(j.revision_id || '')}</b><span class="dim">${$('#rvText') && ($('#rvText').value.trim() || RV.files.length) ? '你有未提交的草稿，刷新前请先提交或清空' : '正在刷新报告…'}</span>
+      <button type="button" class="btn primary" data-rv-reload>立即刷新</button></div>` : '';
+    return `<div class="rv-job ${esc(j.status)}${run ? ' run' : ''}">
+      <div class="rv-job-top"><span class="rv-n">${esc(j.revision_id || 'r?')}</span><b>修改意见</b><span class="rv-pill ${esc(j.status)}">${esc(RV_STATUS[j.status] || j.status)}</span>
+        <span class="rv-total" title="总耗时">${run && start ? `<span data-t0="${start}">${rvClock(Date.now() - start)}</span>` : esc(rvClock(t1 - start))}</span></div>
+      ${steps}${now}${fail}${ok}</div>`;
+  }
+
+  function rvRenderJob() {
+    const box = $('#rvJob');
+    if (!box) return;
+    box.innerHTML = RV.job ? rvJobHtml(RV.job) : '';
+    $('#btnRevise').classList.toggle('run', Boolean(RV.job && !rvDone(RV.job)));
+    rvSyncForm();
+  }
+
+  async function rvLoadRevs() {
+    try {
+      RV.revs = ((await rvApi(`/api/cases/${RV_CASE}/revisions`)).revisions || []).slice().sort((a, b) => (b.n || 0) - (a.n || 0));
+      RV.revErr = '';
+    } catch (err) {
+      RV.revErr = err.message;
+    }
+    rvRenderHist();
+    return RV.revs;
+  }
+
+  function rvChecks(c) {
+    if (!c) return '';
+    if (typeof c === 'string') return esc(c);
+    const n = Array.isArray(c)
+      ? c.reduce((m, x) => { m[x.status] = (m[x.status] || 0) + 1; return m; }, {})
+      : c;
+    const parts = [['pass', '通过', 'ok'], ['warn', '提示', 'w'], ['fail', '未过', 'f'], ['skip', '跳过', '']]
+      .filter(([k]) => n[k]).map(([k, l, cls]) => `<b class="${cls}">${Number(n[k])}</b> ${l}`);
+    return parts.join(' · ');
+  }
+
+  function rvRevHtml(r) {
+    const files = (r.files || []).map(rvAsset).filter(Boolean);
+    const restore = r.kind === 'restore';
+    const snap = rvSnap(r.snapshot);
+    const checks = rvChecks(r.checks);
+    const err = rvErr(r.error);
+    return `<article class="rv-rev ${esc(r.status)}" id="rv-${esc(r.id)}" data-rev="${esc(r.id)}">
+      <header><span class="rv-n">${esc(r.id)}</span><span class="rv-kind${restore ? ' restore' : ''}">${restore ? '恢复' : '修改意见'}</span>
+        <time>${rvWhen(r.created_at)}</time><span class="spacer"></span>
+        ${r.cli ? `<span class="rv-cli">${esc(RV_CLI[r.cli] || r.cli)}</span>` : ''}<span class="rv-pill ${esc(r.status)}">${esc(RV_STATUS[r.status] || r.status)}</span></header>
+      ${(r.targets || []).length ? `<div class="rv-tg">${r.targets.map((t) => `<span class="chip">${esc(rvLabel(t))}</span>`).join('')}</div>` : ''}
+      ${r.text ? `<p class="rv-text">${esc(r.text)}</p>` : ''}
+      ${files.length ? `<div class="rv-att">${files.map((f) => (rvFileKind(f) === 'image'
+        ? `<a href="${esc(f)}" target="_blank" rel="noopener" title="${esc(f.split('/').pop())}"><img src="${esc(f)}" alt="" loading="lazy"></a>`
+        : `<a class="vid" href="${esc(f)}" target="_blank" rel="noopener" title="${esc(f.split('/').pop())}">▶ ${esc(f.split('/').pop())}</a>`)).join('')}</div>` : ''}
+      ${r.summary ? `<div class="rv-sum"><h5>修改说明</h5><p>${esc(r.summary)}</p></div>` : ''}
+      ${checks ? `<div class="rv-chk"><span class="dim">对账</span> ${checks}</div>` : ''}
+      ${err ? `<p class="rv-errline">${esc(err)}</p>` : ''}
+      ${snap && r.status === 'done' ? `<div class="rv-btns"><button type="button" class="btn" data-rv-diff="${esc(r.id)}">查看差异</button>
+        <button type="button" class="btn ghost" data-rv-restore="${esc(r.id)}">${restore ? '撤销这次恢复' : `恢复到 ${esc(r.id)} 之前`}</button></div>` : ''}
+    </article>`;
+  }
+
+  function rvRenderHist() {
+    const box = $('#rvHist');
+    if (!box) return;
+    const revs = RV.revs || [];
+    $('#rvHistN').textContent = revs.length ? revs.length : '';
+    box.innerHTML = RV.revErr && !RV.revs ? `<p class="rv-msg err">读取修改历史失败：${esc(RV.revErr)}</p>`
+      : !RV.revs ? '<p class="dim">读取中…</p>'
+        : !revs.length ? '<div class="rv-empty"><b>还没有修改记录</b><p>提交第一条意见后，每一轮都会先存快照，可以随时查看差异或恢复。</p></div>'
+          : revs.map(rvRevHtml).join('');
+  }
+
+  function rvTab(tab) {
+    RV.tab = tab;
+    $$('#rv [data-rv-tab]').forEach((b) => { b.classList.toggle('on', b.dataset.rvTab === tab); b.setAttribute('aria-selected', String(b.dataset.rvTab === tab)); });
+    $('#rvNew').hidden = tab !== 'new';
+    $('#rvHist').hidden = tab !== 'hist';
+    if (tab === 'hist') rvLoadRevs();
+  }
+
+  function openRevise(target, opener, tab = 'new') {
+    if (!RV.on) return;
+    if (target && RV_TARGETS.has(target)) {
+      if (target === 'all') RV.sel.clear();
+      else if (!RV.sel.has(target)) rvToggle(target);
+      rvRenderTargets();
+      rvSaveDraft();
+    }
+    RV.opener = opener || document.activeElement;
+    const el = $('#rv');
+    el.hidden = false;
+    document.body.classList.add('rv-open');
+    requestAnimationFrame(() => el.classList.add('in'));
+    rvTab(tab);
+    if (tab === 'new') setTimeout(() => $('#rvText').focus(), 60);
+    clearInterval(RV.ticker);
+    RV.ticker = setInterval(() => $$('#rv [data-t0]').forEach((x) => { x.textContent = rvClock(Date.now() - Number(x.dataset.t0)); }), 1000);
+  }
+
+  function closeRevise() {
+    if (!$('#rvDiff').hidden) { $('#rvDiff').hidden = true; $('#rvDiff').innerHTML = ''; return; }
+    const el = $('#rv');
+    if (el.hidden) return;
+    el.classList.remove('in');
+    el.hidden = true;
+    document.body.classList.remove('rv-open');
+    clearInterval(RV.ticker);
+    if (RV.opener && document.contains(RV.opener)) RV.opener.focus();
+  }
+
+  async function rvRestore(id, btn) {
+    const r = (RV.revs || []).find((x) => x.id === id);
+    if (!r) return;
+    const what = r.kind === 'restore' ? `撤销 ${id} 这次恢复，回到恢复前的版本？` : `把 prompts.md 和 analysis.json 恢复到 ${id} 修改之前的版本？`;
+    if (!window.confirm(`${what}\n当前版本会先存成快照，之后仍可在历史里再恢复回来。`)) return;
+    btn.disabled = true;
+    btn.textContent = '恢复中…';
+    try {
+      const res = await rvApi(`/api/cases/${RV_CASE}/revisions/${encodeURIComponent(id)}/restore`, { method: 'POST', timeout: 120000 });
+      sessionStorage.setItem(`${RV_KEY}:focus`, (res.revision && res.revision.id) || '');
+      toast(r.kind === 'restore' ? `已撤销 ${id} 的恢复，正在刷新…` : `已恢复到 ${id} 之前，正在刷新…`);
+      setTimeout(() => location.reload(), 900);
+    } catch (err) {
+      btn.disabled = false;
+      btn.textContent = `恢复到 ${id} 之前`;
+      toast(err.status === 409 ? '有修改任务在跑，完成后再恢复' : `恢复失败：${err.message}`);
+    }
+  }
+
+  function rvClick(e) {
+    const t = e.target.closest('button, [data-rv-close]');
+    if (!t) return;
+    const d = t.dataset;
+    if ('rvClose' in d) closeRevise();
+    else if (d.rvTab) rvTab(d.rvTab);
+    else if (d.rvTarget) { rvToggle(d.rvTarget); rvRenderTargets(); rvSaveDraft(); $(`#rvTargets [data-rv-target="${CSS.escape(d.rvTarget)}"]`)?.focus(); }
+    else if (d.rvUnfile) rvRemoveFile(Number(d.rvUnfile));
+    else if ('rvRetry' in d) rvRetry(t);
+    else if ('rvDetail' in d) { RV.showDetail = !RV.showDetail; rvRenderJob(); }
+    else if ('rvDismiss' in d) { RV.job = null; sessionStorage.removeItem(`${RV_KEY}:job`); rvRenderJob(); rvSay(''); }
+    else if ('rvReload' in d) location.reload();
+    else if (d.rvDiff) rvShowDiff(d.rvDiff);
+    else if (d.rvRestore) rvRestore(d.rvRestore, t);
+  }
+
+  /* ----- diff: snapshot (before rN) vs the next snapshot or the current files ----- */
+  function rvParsePrompts(text) {
+    const out = { intro: [], blocks: [] };
+    let ver = '';
+    let cur = null;
+    String(text || '').split('\n').forEach((line) => {
+      if (/^# /.test(line) && !ver) { out.title = line.slice(2).trim(); return; }
+      if (/^## /.test(line)) { ver = line.slice(3).trim(); cur = null; out.blocks.push({ ver, title: '', head: true, body: [ver] }); return; }
+      if (/^### /.test(line) && ver) { cur = { ver, title: line.slice(4).trim(), body: [] }; out.blocks.push(cur); return; }
+      if (/^\s*```/.test(line)) return;
+      if (!ver) out.intro.push(line);
+      else if (cur) cur.body.push(line);
+    });
+    const blocks = out.blocks.map((b) => ({ ...b, body: b.body.join('\n').trim(), key: `${rvLetter(b.ver) || b.ver}|${b.head ? '#' : b.title}` }));
+    const intro = out.intro.join('\n').trim();
+    return [...(out.title || intro ? [{ key: '|intro', ver: '', title: '标题与说明', body: [out.title ? `# ${out.title}` : '', intro].filter(Boolean).join('\n') }] : []), ...blocks];
+  }
+
+  function rvFlatten(obj, prefix = '', out = []) {
+    if (obj && typeof obj === 'object') {
+      const entries = Array.isArray(obj) ? obj.map((v, i) => [i, v]) : Object.entries(obj);
+      if (!entries.length) out.push(`${prefix}: ${Array.isArray(obj) ? '[]' : '{}'}`);
+      entries.forEach(([k, v]) => rvFlatten(v, prefix ? (Array.isArray(obj) ? `${prefix}[${k}]` : `${prefix}.${k}`) : String(k), out));
+    } else out.push(`${prefix}: ${typeof obj === 'string' ? obj : JSON.stringify(obj)}`);
+    return out;
+  }
+
+  function rvLcs(a, b) {
+    const n = a.length;
+    const m = b.length;
+    if (n * m > 4e6) return [...a.map((x) => ['del', x]), ...b.map((x) => ['ins', x])];
+    const dp = Array.from({ length: n + 1 }, () => new Uint32Array(m + 1));
+    for (let i = n - 1; i >= 0; i -= 1) for (let j = m - 1; j >= 0; j -= 1) dp[i][j] = a[i] === b[j] ? dp[i + 1][j + 1] + 1 : Math.max(dp[i + 1][j], dp[i][j + 1]);
+    const ops = [];
+    let i = 0;
+    let j = 0;
+    while (i < n && j < m) {
+      if (a[i] === b[j]) { ops.push(['eq', a[i]]); i += 1; j += 1; } else if (dp[i + 1][j] >= dp[i][j + 1]) { ops.push(['del', a[i]]); i += 1; } else { ops.push(['ins', b[j]]); j += 1; }
+    }
+    while (i < n) ops.push(['del', a[i++]]);
+    while (j < m) ops.push(['ins', b[j++]]);
+    return ops;
+  }
+
+  function rvInline(a, b) {
+    const ca = Array.from(a);
+    const cb = Array.from(b);
+    if (ca.length * cb.length > 360000) return { del: `<del>${esc(a)}</del>`, ins: `<ins>${esc(b)}</ins>`, d: ca.length, i: cb.length };
+    const ops = rvLcs(ca, cb);
+    const wrap = (keep, tag) => {
+      let html = '';
+      let run = '';
+      let mode = '';
+      const flush = () => { if (run) html += mode === 'eq' ? esc(run) : `<${tag}>${esc(run)}</${tag}>`; run = ''; };
+      ops.forEach(([op, ch]) => {
+        if (op !== 'eq' && op !== keep) return;
+        if (op !== mode) { flush(); mode = op; }
+        run += ch;
+      });
+      flush();
+      return html;
+    };
+    return { del: wrap('del', 'del'), ins: wrap('ins', 'ins'), d: ops.filter((o) => o[0] === 'del').length, i: ops.filter((o) => o[0] === 'ins').length };
+  }
+
+  function rvDiffRows(before, after) {
+    const ops = rvLcs(before.split('\n'), after.split('\n'));
+    const rows = [];
+    let added = 0;
+    let removed = 0;
+    for (let k = 0; k < ops.length;) {
+      if (ops[k][0] === 'eq') { rows.push({ t: 'eq', html: esc(ops[k][1]) }); k += 1; continue; }
+      const dels = [];
+      const inss = [];
+      while (k < ops.length && ops[k][0] !== 'eq') { (ops[k][0] === 'del' ? dels : inss).push(ops[k][1]); k += 1; }
+      const pairs = Math.min(dels.length, inss.length);
+      const dRows = [];
+      const iRows = [];
+      dels.forEach((line, x) => {
+        if (x < pairs) {
+          const r = rvInline(line, inss[x]);
+          dRows.push({ t: 'del', html: r.del });
+          iRows.push({ t: 'ins', html: r.ins });
+          removed += r.d;
+          added += r.i;
+        } else { dRows.push({ t: 'del', html: `<del>${esc(line)}</del>` }); removed += Array.from(line).length; }
+      });
+      inss.slice(pairs).forEach((line) => { iRows.push({ t: 'ins', html: `<ins>${esc(line)}</ins>` }); added += Array.from(line).length; });
+      rows.push(...dRows, ...iRows);
+    }
+    const keep = rows.map((r, x) => r.t !== 'eq' || rows.slice(Math.max(0, x - 1), x + 2).some((y) => y.t !== 'eq'));
+    const html = [];
+    let gap = 0;
+    rows.forEach((r, x) => {
+      if (!keep[x]) { gap += 1; return; }
+      if (gap) { html.push(`<div class="dl gap">⋯ ${gap} 行未变</div>`); gap = 0; }
+      html.push(`<div class="dl ${r.t}"><span class="g">${r.t === 'del' ? '−' : r.t === 'ins' ? '+' : ''}</span><span class="tx">${r.html || '&nbsp;'}</span></div>`);
+    });
+    if (gap) html.push(`<div class="dl gap">⋯ ${gap} 行未变</div>`);
+    return { html: html.join(''), added, removed };
+  }
+
+  async function rvFetchText(url) {
+    try {
+      const r = await fetch(url, { cache: 'no-store' });
+      return r.ok ? await r.text() : '';
+    } catch {
+      return '';
+    }
+  }
+
+  async function rvShowDiff(id) {
+    const revs = (RV.revs || []).slice().sort((a, b) => (a.n || 0) - (b.n || 0));
+    const i = revs.findIndex((r) => r.id === id);
+    const r = revs[i];
+    const before = r && rvSnap(r.snapshot);
+    if (!before) return;
+    const next = revs.slice(i + 1).find((x) => rvSnap(x.snapshot));
+    const after = next ? rvSnap(next.snapshot) : '';
+    const box = $('#rvDiff');
+    const sub = `${esc(id)} 修改前 → ${next ? `${esc(id)} 修改后（${esc(next.id)} 之前）` : '当前版本'}`;
+    box.innerHTML = `<div class="rv-diff-card"><div class="rv-diff-head"><div><span class="rv-kicker">差异 · ${esc(r.kind === 'restore' ? '恢复' : '修改意见')}</span><h3 id="rvDiffTitle">${sub}</h3></div>
+      <button type="button" class="btn ghost icon" data-rv-close title="关闭 (Esc)" aria-label="关闭">×</button></div><div class="rv-diff-body"><p class="dim">对比中…</p></div></div>`;
+    box.hidden = false;
+    box.querySelector('[data-rv-close]').focus();
+    const [pA, pB, aA, aB] = await Promise.all([
+      rvFetchText(`${before}prompts.md`), rvFetchText(`${after}prompts.md`),
+      rvFetchText(`${before}analysis.json`), rvFetchText(`${after}analysis.json`),
+    ]);
+    if (box.hidden) return;
+    const secs = [];
+    const ba = rvParsePrompts(pA);
+    const bb = rvParsePrompts(pB);
+    const keys = [...new Set([...ba.map((b) => b.key), ...bb.map((b) => b.key)])];
+    keys.forEach((key) => {
+      const x = ba.find((b) => b.key === key);
+      const y = bb.find((b) => b.key === key);
+      const oldBody = x ? x.body : '';
+      const newBody = y ? y.body : '';
+      if (oldBody === newBody) return;
+      const ref = y || x;
+      const L = rvLetter(ref.ver);
+      const title = ref.head ? `${L ? `${L} 版` : esc(ref.ver)} · 版本标题` : ref.ver ? `${L ? `${L} 版` : ref.ver} · ${ref.title || '正文'}` : ref.title;
+      secs.push({ title, tag: !x ? '新增' : !y ? '删除' : '', ...rvDiffRows(oldBody, newBody) });
+    });
+    const parse = (t) => { try { return t ? rvFlatten(JSON.parse(t)).join('\n') : ''; } catch { return t; } };
+    const ja = parse(aA);
+    const jb = parse(aB);
+    if (ja !== jb) secs.push({ title: '分析 · analysis.json', tag: '按字段', ...rvDiffRows(ja, jb) });
+    const tot = secs.reduce((s, x) => [s[0] + x.added, s[1] + x.removed], [0, 0]);
+    box.querySelector('.rv-diff-body').innerHTML = !pA && !aA ? '<p class="rv-msg err">读取快照失败：快照文件不存在或服务不可用</p>'
+      : !secs.length ? '<div class="rv-empty"><b>两版完全一致</b><p>prompts.md 与 analysis.json 都没有变化。</p></div>'
+        : `<p class="rv-diff-sum">${secs.length} 个小节有变化 · <ins>+${tot[0]}</ins> <del>−${tot[1]}</del> 字</p>${secs.map((s) => `
+          <section class="rv-dsec"><h4>${esc(s.title)}${s.tag ? `<span class="tag">${esc(s.tag)}</span>` : ''}<span class="count"><ins>+${s.added}</ins> <del>−${s.removed}</del></span></h4>
+            <div class="rv-dbody">${s.html}</div></section>`).join('')}`;
+  }
+
+  function rvFocusRevised() {
+    const fromHash = (/^#rv=(r\d+)$/.exec(location.hash) || [])[1];
+    const rev = fromHash || sessionStorage.getItem(`${RV_KEY}:focus`);
+    if (rev == null) return;
+    sessionStorage.removeItem(`${RV_KEY}:focus`);
+    if (fromHash) history.replaceState(null, '', location.pathname + location.search);
+    const versions = (DOC.prompts && DOC.prompts.versions) || [];
+    const vi = versions.findIndex((v) => v.blocks.some((b) => b.revised === rev));
+    if (vi >= 0) {
+      promptTab = vi;
+      renderPrompts();
+      const blocks = $$(`#sec-prompts .prompt-block[data-revised="${CSS.escape(rev)}"]`);
+      blocks.forEach((b) => b.classList.add('rv-flash'));
+      setTimeout(() => blocks[0]?.scrollIntoView({ block: 'center' }), 120);
+    } else if (DOC.analysis_revised === rev) {
+      $('#sec-hero').scrollIntoView({ block: 'start' });
+    }
+    if (rev) toast(`${rev} 已应用 · 在「修改历史」里可以查看差异`);
+  }
+
+  function initRevise() {
+    document.addEventListener('click', (e) => {
+      const entry = e.target.closest('[data-rv]');
+      if (entry && RV.on) { e.preventDefault(); openRevise(entry.dataset.rv, entry); return; }
+      const hist = e.target.closest('[data-rv-hist]');
+      if (hist && RV.on) {
+        openRevise('', hist, 'hist');
+        const id = hist.dataset.rvHist;
+        if (id) rvLoadRevs().then(() => { const el = document.getElementById(`rv-${id}`); if (el) { el.classList.add('rv-flash'); el.scrollIntoView({ block: 'nearest' }); } });
+      }
+    });
+    $('#rvDiff').addEventListener('click', (e) => { if (e.target.id === 'rvDiff' || e.target.closest('[data-rv-close]')) closeRevise(); });
+    rvFocusRevised();
+    if (!/^https?:$/.test(location.protocol)) return;
+    rvApi('/api/health', { timeout: 2500 }).then((h) => {
+      if (!h.ok) return;
+      RV.on = true;
+      document.body.classList.add('rv-on');
+      rvShell();
+      const fromHash = () => {
+        if (location.hash !== '#revise') return;
+        history.replaceState(null, '', location.pathname + location.search);
+        openRevise('all');
+      };
+      window.addEventListener('hashchange', fromHash);
+      fromHash();
+      rvLoadRevs().then((revs) => {
+        let saved = {};
+        try { saved = JSON.parse(sessionStorage.getItem(`${RV_KEY}:job`) || '{}'); } catch { saved = {}; }
+        const live = (revs || []).find((r) => (r.status === 'queued' || r.status === 'running') && r.job_id);
+        const jobId = (live && live.job_id) || saved.job;
+        if (!jobId) return;
+        RV.job = { id: jobId, status: 'queued', revision_id: (live && live.id) || saved.rev, stages: [] };
+        rvRenderJob();
+        rvPoll();
+      });
+    }).catch(() => {});
+  }
+
   renderHero();
   initPlayer();
   renderTracks();
@@ -821,4 +1522,5 @@
     const i = SEGS.findIndex((s) => `#${s.id}` === location.hash);
     if (i >= 0) seek(SEGS[i].start + 0.001);
   }
+  initRevise();
 })();

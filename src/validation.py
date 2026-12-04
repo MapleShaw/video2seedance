@@ -5,12 +5,7 @@ Output validation module for shot_prompts.json schema compliance.
 Ensures no orphaned character references, validates structure, and checks for consistency.
 """
 
-from typing import Dict, List, Set, Tuple
-
-
-class ValidationError(Exception):
-    """Raised when validation fails."""
-    pass
+from typing import Dict, List, Set
 
 
 class WarningMessage:

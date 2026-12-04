@@ -52,6 +52,8 @@ PARAMS = {
 }
 
 NARRATIVE_FUNCTIONS = ["hook", "setup", "build", "twist", "payoff", "ending"]
+VIDEO_EXTS = (".mp4", ".mov", ".webm", ".mkv", ".m4v")
+VALID_CASE_STATUSES = ("", "pub", "del")
 
 
 # --------------------------------------------------------------------------
@@ -417,7 +419,7 @@ def guess_video(case_dir: Path, analysis: dict) -> Path | None:
         day, num = m.group(1), m.group(2)
         folder = PROJECT_ROOT / "downloads" / day
         for name in (num, str(int(num)), f"{int(num):03d}"):
-            for ext in (".mp4", ".mov", ".webm", ".mkv"):
+            for ext in VIDEO_EXTS:
                 cand = folder / f"{name}{ext}"
                 if cand.is_file():
                     return cand
@@ -645,6 +647,80 @@ def stamp_prompts(case_dir: Path, prompts: dict | None) -> None:
         hist_path.write_text(json.dumps(new_hist, ensure_ascii=False, indent=1), encoding="utf-8")
 
 
+def load_revisions(case_dir: Path) -> list[dict]:
+    """Feedback rounds recorded by the revise pipeline in revisions.json ({"revisions": [...]} or a bare list)."""
+    path = case_dir / "revisions.json"
+    try:
+        data = json.loads(path.read_text(encoding="utf-8")) if path.exists() else []
+    except (OSError, json.JSONDecodeError):
+        return []
+    items = data.get("revisions") if isinstance(data, dict) else data
+    if not isinstance(items, list):
+        return []
+    return sorted((r for r in items if isinstance(r, dict) and r.get("id")), key=lambda r: r.get("n") or 0)
+
+
+def applied_revisions(revisions: list[dict]) -> list[dict]:
+    """Rounds whose edits are in the files: done, or running its report stage (the report is rebuilt before "done")."""
+    return [r for r in revisions if r.get("status") not in ("failed", "queued")]
+
+
+def _rev_time(value) -> str:
+    if isinstance(value, (int, float)) and value > 0:
+        return _fmt_time(value / 1000 if value > 1e12 else value)
+    return str(value or "").replace("T", " ")[:16]
+
+
+def _block_key(version_title: str, block_title: str) -> str:
+    m = re.search(r"版本\s*([A-Z])", version_title)
+    return f"{m.group(1) if m else version_title}|{block_title}"
+
+
+def _revision_state(folder: Path) -> tuple[dict[str, str], object]:
+    blocks: dict[str, str] = {}
+    p = folder / "prompts.md"
+    if p.exists():
+        for v in parse_prompts_md(p.read_text(encoding="utf-8"))["versions"]:
+            for b in v["blocks"]:
+                blocks.setdefault(_block_key(v["title"], b["title"]), b["body"])
+    try:
+        analysis = json.loads((folder / "analysis.json").read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        analysis = None
+    return blocks, analysis
+
+
+def mark_revisions(case_dir: Path, prompts: dict | None, revisions: list[dict]) -> str:
+    """
+    Tag each prompt block with the latest revision that changed it (b["revised"] = "r2").
+    A snapshot holds the files as they were before its revision; the state after a revision is
+    the next snapshot, or the current files, so failed rounds (restored from their snapshot) mark
+    nothing. Returns the latest revision id that changed analysis.json.
+    """
+    root = case_dir.resolve()
+    snaps = []
+    for r in revisions:
+        folder = (root / str(r.get("snapshot") or "")).resolve()
+        if r.get("snapshot") and folder != root and folder.is_relative_to(root) and folder.is_dir():
+            snaps.append((r, folder))
+    states = [_revision_state(folder) for _, folder in snaps] + [_revision_state(root)]
+    block_rev: dict[str, str] = {}
+    analysis_rev = ""
+    for i, (r, _) in enumerate(snaps):
+        (before, a_before), (after, a_after) = states[i], states[i + 1]
+        for key in set(before) | set(after):
+            if before.get(key) != after.get(key):
+                block_rev[key] = r["id"]
+        if a_before is not None and a_after is not None and a_before != a_after:
+            analysis_rev = r["id"]
+    for v in (prompts or {}).get("versions") or []:
+        for b in v["blocks"]:
+            rid = block_rev.get(_block_key(v["title"], b["title"]))
+            if rid:
+                b["revised"] = rid
+    return analysis_rev
+
+
 def case_updated_ts(case_dir: Path) -> float:
     """Latest change among the case's editable deliverables."""
     files = [case_dir / "analysis.json", *case_dir.glob("*prompts.md")]
@@ -686,10 +762,6 @@ def camera_claim(text: str) -> str:
     if mv and st:
         return "mixed"
     return "moving" if mv else "static" if st else ""
-
-
-def _status(ok: bool, warn: bool = False) -> str:
-    return "pass" if ok else ("warn" if warn else "fail")
 
 
 def run_checks(analysis: dict, measure: dict | None, segments: list[dict], prompts: dict | None) -> list[dict]:
@@ -927,6 +999,8 @@ def build_doc(case_dir: Path, video: Path | None, threshold: float, embed: bool,
 
     prompts = load_prompts(case_dir)
     stamp_prompts(case_dir, prompts)
+    revisions = load_revisions(case_dir)
+    analysis_revised = mark_revisions(case_dir, prompts, revisions)
 
     frames, strip = collect_frames(case_dir, video, measure, segments, embed, report_path.parent)
     checks = run_checks(analysis, measure, segments, prompts)
@@ -952,6 +1026,8 @@ def build_doc(case_dir: Path, video: Path | None, threshold: float, embed: bool,
         "frames": frames,
         "filmstrip": strip,
         "prompts": prompts,
+        "revisions": revisions,
+        "analysis_revised": analysis_revised,
         "checks": checks,
         "stats": compute_stats(analysis, measure, segments),
         "functions": NARRATIVE_FUNCTIONS,
@@ -1018,16 +1094,13 @@ def _report_summary(report: Path) -> tuple[dict, str]:
 
 def _probe_dims(video: Path) -> dict:
     try:
-        r = subprocess.run(["ffprobe", "-v", "error", "-select_streams", "v:0",
-                            "-show_entries", "stream=width,height:format=duration", "-of", "json", str(video)],
-                           capture_output=True, text=True, timeout=20)
-        j = json.loads(r.stdout or "{}")
-        s = (j.get("streams") or [{}])[0]
-        w, h = int(s.get("width") or 0), int(s.get("height") or 0)
-        return {"duration": round(float((j.get("format") or {}).get("duration") or 0), 1),
-                "aspect": ("9:16" if h > w else "16:9" if w > h else "1:1") if w and h else ""}
-    except (OSError, ValueError, subprocess.TimeoutExpired, json.JSONDecodeError):
+        info = probe(video)
+    except (OSError, RuntimeError, ValueError, subprocess.TimeoutExpired, json.JSONDecodeError):
         return {}
+    return {
+        "duration": round(float(info.get("duration") or 0), 1),
+        "aspect": info.get("aspect") or "",
+    }
 
 
 def load_goodcases(good_dir: Path, output_root: Path) -> dict:
@@ -1082,6 +1155,17 @@ def load_goodcases(good_dir: Path, output_root: Path) -> dict:
     return {"groups": groups}
 
 
+def load_source(case_dir: Path) -> dict | None:
+    """Provenance written by the pipeline: where the case video came from."""
+    try:
+        src = json.loads((case_dir / "source.json").read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None
+    if not isinstance(src, dict):
+        return None
+    return {k: src.get(k) or "" for k in ("platform", "url", "uploader", "origin")}
+
+
 def build_goodcase(output_root: Path) -> tuple[Path | None, int]:
     output_root = output_root.resolve()
     data = load_goodcases(output_root.parent / "goodcase", output_root)
@@ -1094,67 +1178,139 @@ def build_goodcase(output_root: Path) -> tuple[Path | None, int]:
     return out, sum(len(g["items"]) for g in data["groups"])
 
 
+INDEX_SCHEMA = 1
+
+
+def _batch_date(batch: str, ts: float) -> str:
+    """MMDD batch -> ISO date; the year comes from the case file time, stepping back when MMDD lies ahead of it."""
+    ref = datetime.fromtimestamp(ts)
+    try:
+        day = datetime(ref.year, int(batch[:2]), int(batch[2:]))
+    except ValueError:
+        return ref.strftime("%Y-%m-%d")
+    if day.date() > ref.date():
+        try:
+            day = day.replace(year=ref.year - 1)
+        except ValueError:
+            return ref.strftime("%Y-%m-%d")
+    return day.strftime("%Y-%m-%d")
+
+
+def resolve_case_status(case_dir: Path, analysis: dict) -> str:
+    """Resolve case status: case.json > analysis.meta.status > dir suffix (_pub/_del) > ''."""
+    case_meta_path = case_dir / "case.json"
+    if case_meta_path.is_file():
+        try:
+            case_meta = json.loads(case_meta_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            case_meta = None
+        if isinstance(case_meta, dict) and "status" in case_meta:
+            status = case_meta["status"]
+            if isinstance(status, str) and status in VALID_CASE_STATUSES:
+                return status
+
+    meta = analysis.get("meta") if isinstance(analysis, dict) else None
+    if isinstance(meta, dict) and "status" in meta:
+        status = meta["status"]
+        if isinstance(status, str) and status in VALID_CASE_STATUSES:
+            return status
+
+    if case_dir.name.endswith("_pub"):
+        return "pub"
+    if case_dir.name.endswith("_del"):
+        return "del"
+    return ""
+
+
+def case_summary(d: Path, output_root: Path) -> dict | None:
+    """
+    One gallery record (schema INDEX_SCHEMA). Paths are relative to output_root.
+
+    id, title, one_sentence, hook, keywords[≤4]          identity and searchable text
+    date (YYYY-MM-DD), batch (MMDD), seq                  case-name ordering; date derives the year
+    platform ("" when unknown | "upload" | douyin…), source {platform,url,uploader,origin} | None
+    status ("" in progress | "pub" | "del"), prompt_kind ("" | "legacy" | "abc"), checks {pass,warn,fail,skip}
+    duration, aspect, shots, format, pace                 measured video facts
+    cover, thumbs[≤8], report, has_prompts                links
+    mtime, updated_ts (epoch s), updated_at               freshness
+    revisions (applied feedback/restore rounds), last_revision_at ("YYYY-MM-DD HH:MM" | "")
+    """
+    aj = d / "analysis.json"
+    try:
+        a = json.loads(aj.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None
+    meta, summary = a.get("meta") or {}, a.get("summary") or {}
+    cover = ""
+    for cand in [d / "report_assets" / "B01a.jpg", *sorted((d / "frames").glob("frame_*.jpg"))[:1]]:
+        if cand.exists():
+            cover = os.path.relpath(cand, output_root)
+            break
+    m = {}
+    if (d / "measure.json").exists():
+        try:
+            m = json.loads((d / "measure.json").read_text(encoding="utf-8"))
+        except json.JSONDecodeError:
+            m = {}
+    thumbs = [os.path.relpath(p, output_root) for p in sorted((d / "report_assets").glob("B*a.jpg"))[:8]]
+    mtime = aj.stat().st_mtime
+    # "0919_001" / "0607_003_pub" -> batch 0919, seq 1; other names fall back to file time
+    dm = re.match(r"^(\d{4})_(\d+)", d.name)
+    batch = dm.group(1) if dm else datetime.fromtimestamp(mtime).strftime("%m%d")
+    seq = int(dm.group(2)) if dm else 0
+    checks, prompt_kind = _report_summary(d / "report.html")
+    updated = case_updated_ts(d) or mtime
+    source = load_source(d)
+    revised = applied_revisions(load_revisions(d))
+    platform = ""
+    if source:
+        platform = "upload" if source["origin"] == "upload" and not source["url"] else source["platform"]
+    return {
+        "id": d.name,
+        "title": meta.get("title") or d.name,
+        "one_sentence": summary.get("one_sentence", ""),
+        "hook": (a.get("viral_mechanics") or {}).get("hook_type", ""),
+        "keywords": ((a.get("visual_language") or {}).get("style_keywords") or [])[:4],
+        "date": _batch_date(batch, mtime),
+        "batch": batch,
+        "seq": seq,
+        "platform": platform,
+        "source": source,
+        "status": resolve_case_status(d, a),
+        "prompt_kind": prompt_kind,
+        "checks": checks,
+        "duration": (m.get("probe") or {}).get("duration") or meta.get("duration_seconds"),
+        "aspect": (m.get("probe") or {}).get("aspect") or meta.get("aspect_ratio", ""),
+        "shots": len(m.get("shots", [])) or meta.get("estimated_shot_count"),
+        "format": meta.get("primary_format", ""),
+        "pace": meta.get("pace", ""),
+        "cover": cover,
+        "thumbs": thumbs,
+        "report": f"{d.name}/report.html" if (d / "report.html").exists() else "",
+        "has_prompts": (d / "prompts.md").exists(),
+        "mtime": int(mtime),
+        "updated_ts": int(updated),
+        "updated_at": _fmt_time(updated),
+        "revisions": len(revised),
+        "last_revision_at": _rev_time(revised[-1].get("created_at")) if revised else "",
+    }
+
+
+def collect_cases(output_root: Path) -> list[dict]:
+    output_root = output_root.resolve()
+    dirs = sorted(p for p in output_root.iterdir() if p.is_dir() and (p / "analysis.json").exists())
+    return [c for c in (case_summary(d, output_root) for d in dirs) if c]
+
+
 def build_index(output_root: Path) -> Path:
     """Gallery page linking every case report under output_root."""
     output_root = output_root.resolve()
-    cases = []
-    for d in sorted(p for p in output_root.iterdir() if p.is_dir()):
-        aj = d / "analysis.json"
-        if not aj.exists():
-            continue
-        try:
-            a = json.loads(aj.read_text(encoding="utf-8"))
-        except json.JSONDecodeError:
-            continue
-        meta, summary = a.get("meta") or {}, a.get("summary") or {}
-        cover = ""
-        for cand in [d / "report_assets" / "B01a.jpg", *sorted((d / "frames").glob("frame_*.jpg"))[:1]]:
-            if cand.exists():
-                cover = os.path.relpath(cand, output_root)
-                break
-        m = {}
-        if (d / "measure.json").exists():
-            try:
-                m = json.loads((d / "measure.json").read_text(encoding="utf-8"))
-            except json.JSONDecodeError:
-                m = {}
-        thumbs = [os.path.relpath(p, output_root) for p in sorted((d / "report_assets").glob("B*a.jpg"))[:8]]
-        mtime = aj.stat().st_mtime
-        # "0919_001" / "0607_003_pub" -> batch 0919, seq 1; other names fall back to file time
-        dm = re.match(r"^(\d{4})_(\d+)", d.name)
-        batch = dm.group(1) if dm else datetime.fromtimestamp(mtime).strftime("%m%d")
-        seq = int(dm.group(2)) if dm else 0
-        checks, prompt_kind = _report_summary(d / "report.html")
-        updated = case_updated_ts(d) or mtime
-        cases.append({
-            "id": d.name,
-            "title": meta.get("title") or d.name,
-            "one_sentence": summary.get("one_sentence", ""),
-            "duration": (m.get("probe") or {}).get("duration") or meta.get("duration_seconds"),
-            "aspect": (m.get("probe") or {}).get("aspect") or meta.get("aspect_ratio", ""),
-            "format": meta.get("primary_format", ""),
-            "pace": meta.get("pace", ""),
-            "shots": len(m.get("shots", [])) or meta.get("estimated_shot_count"),
-            "hook": (a.get("viral_mechanics") or {}).get("hook_type", ""),
-            "keywords": ((a.get("visual_language") or {}).get("style_keywords") or [])[:4],
-            "cover": cover,
-            "report": f"{d.name}/report.html" if (d / "report.html").exists() else "",
-            "has_prompts": (d / "prompts.md").exists(),
-            "status": "pub" if d.name.endswith("_pub") else "del" if d.name.endswith("_del") else "",
-            "batch": batch,
-            "seq": seq,
-            "mtime": int(mtime),
-            "updated_at": _fmt_time(updated),
-            "updated_ts": int(updated),
-            "thumbs": thumbs,
-            "checks": checks,
-            "prompt_kind": prompt_kind,
-        })
+    cases = collect_cases(output_root)
     _, good_n = build_goodcase(output_root)
     tpl = (ASSET_DIR / "index.html").read_text(encoding="utf-8")
     css = (ASSET_DIR / "report.css").read_text(encoding="utf-8")
     page = (tpl.replace("/*{{CSS}}*/", css)
-               .replace("{{CASES}}", _inline_json({"cases": cases, "goodcase": good_n,
+               .replace("{{CASES}}", _inline_json({"schema": INDEX_SCHEMA, "cases": cases, "goodcase": good_n,
                                                     "generated_at": datetime.now().strftime("%Y-%m-%d %H:%M")})))
     out = output_root / "index.html"
     out.write_text(page, encoding="utf-8")

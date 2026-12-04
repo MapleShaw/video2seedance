@@ -1,25 +1,54 @@
 import argparse
 import json
-import os
 import subprocess
 import time
 from math import gcd
 from pathlib import Path
 
-# 自动加载项目根目录 .env
-try:
-    from dotenv import load_dotenv
-    load_dotenv(Path(__file__).parent.parent / ".env")
-except ImportError:
-    pass
+from config import load_config, load_env
+
+load_env()
 
 from google import genai
 from google.genai import types
 
 from prompts import SYSTEM_PROMPT, build_user_prompt
-from utils import extract_first_json_block
-from formatter import render_markdown_stub
 from shot_prompt_generator import generate_shot_prompts, render_prompts_md, DEFAULT_MODEL
+
+
+def extract_first_json_block(raw_text: str):
+    raw_text = raw_text.strip()
+    json_start = raw_text.find("{")
+    if json_start == -1:
+        raise ValueError("No JSON object found in model output.")
+
+    brace_count = 0
+    json_end = None
+
+    for idx, ch in enumerate(raw_text[json_start:], start=json_start):
+        if ch == "{":
+            brace_count += 1
+        elif ch == "}":
+            brace_count -= 1
+            if brace_count == 0:
+                json_end = idx + 1
+                break
+
+    if json_end is None:
+        raise ValueError("Could not locate complete JSON block.")
+
+    json_part = raw_text[json_start:json_end]
+    markdown_part = raw_text[json_end:].strip()
+    return json.loads(json_part), markdown_part
+
+
+def render_markdown_stub(data: dict) -> str:
+    summary = data.get("summary", {})
+    viral = data.get("viral_mechanics", {})
+    transferable = data.get("transferable_pattern", {})
+    seedance = data.get("seedance_translation", {})
+
+    return f"""# 视频案例分析报告\n\n## 1. 一句话结论\n{summary.get('one_sentence', 'uncertain')}\n\n## 2. 它为什么成立\n- 核心吸引力：{summary.get('core_appeal', 'uncertain')}\n- Hook 类型：{viral.get('hook_type', 'uncertain')}\n\n## 3. 可迁移骨架\n- 必须保留：{', '.join(transferable.get('must_keep', [])) or 'uncertain'}\n- 可以替换：{', '.join(transferable.get('replaceable', [])) or 'uncertain'}\n- 抽象公式：{transferable.get('abstract_pattern', 'uncertain')}\n\n## 4. 转译给 Seedance\n- 推荐模式：{seedance.get('recommended_mode', 'uncertain')}\n- 原因：{seedance.get('why', 'uncertain')}\n- 风险点：{', '.join(seedance.get('risk_points', [])) or 'uncertain'}\n"""
 
 
 def detect_aspect_ratio(video_path: str) -> str | None:
@@ -65,7 +94,7 @@ def run_gemini(video_path, prompt, model="gemini-2.5-flash"):
     使用 google-genai SDK 上传视频并分析。
     需要设置环境变量 GEMINI_API_KEY。
     """
-    api_key = os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY")
+    api_key = load_config().model_api.gemini_api_key
     if not api_key:
         raise RuntimeError("请设置环境变量 GEMINI_API_KEY")
 

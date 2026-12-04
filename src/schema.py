@@ -1,3 +1,5 @@
+ANALYSIS_SCHEMA_VERSION = 1
+
 ANALYSIS_SCHEMA = {
     "type": "object",
     "required": [
@@ -14,7 +16,16 @@ ANALYSIS_SCHEMA = {
         "next_step_assets",
     ],
     "properties": {
-        "meta": {"type": "object"},
+        "schema_version": {"type": "integer", "minimum": 1},
+        "meta": {
+            "type": "object",
+            "properties": {
+                "status": {"type": "string", "enum": ["", "pub", "del"]},
+                "workspace_id": {"type": "string"},
+                "case_uuid": {"type": "string"},
+            },
+            "additionalProperties": True,
+        },
         "summary": {"type": "object"},
         "timeline": {
             "type": "array",

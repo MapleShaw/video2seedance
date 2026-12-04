@@ -8,6 +8,7 @@ sys.path.insert(0, str(Path(__file__).parent.parent / "src"))
 
 from shot_prompt_generator import (
     _extract_continuity_directives,
+    _resolve_character_reference_mode,
     _resolve_music_generation_directive,
     _resolve_realism_camera_directive,
     build_single_prompt_user_prompt,
@@ -83,8 +84,9 @@ class TestSeedancePromptContract(unittest.TestCase):
         self.assertIn('"id": "B"', prompt)
         self.assertIn('"id": "C"', prompt)
         self.assertIn("不得写“同上/与 A 相同”", prompt)
-        self.assertIn("同一人物存在眼镜→无眼镜", prompt)
-        self.assertIn("以用户上传的 @图片1 为身份与构图参考", prompt)
+        self.assertIn("每个 A/B/C 版本只能输出一个 character_prompt", prompt)
+        self.assertIn("不要输出 character_prompts 数组", prompt)
+        self.assertNotIn("以用户上传的 @图片1 为身份与构图参考", prompt)
 
     def test_prompts_markdown_groups_character_and_video_by_version(self):
         data = {
@@ -130,6 +132,24 @@ class TestSeedancePromptContract(unittest.TestCase):
         )
         self.assertLess(markdown.index("人物一"), markdown.index("人物二"))
         self.assertLess(markdown.index("人物二"), markdown.index("### 视频 Prompt"))
+
+    def test_character_reference_defaults_to_one_opening_image(self):
+        prompt = build_single_prompt_user_prompt(self.analysis_data)
+        self.assertEqual(_resolve_character_reference_mode(self.analysis_data), "single")
+        self.assertIn("只能输出一个 character_prompt", prompt)
+        self.assertIn("不要输出 character_prompts 数组", prompt)
+        self.assertIn("默认直接引用开场人物/群像参考图", prompt)
+
+    def test_multiple_character_reference_requires_explicit_mode(self):
+        prompt = build_single_prompt_user_prompt(
+            self.analysis_data,
+            character_reference_mode="multiple",
+        )
+        self.assertEqual(
+            _resolve_character_reference_mode(self.analysis_data, "multiple"),
+            "multiple",
+        )
+        self.assertIn("已明确要求多套人物参考图", prompt)
 
     def test_ugc_audio_rule_generates_specific_bgm_by_default(self):
         directive = _resolve_realism_camera_directive(self.analysis_data)

@@ -1,10 +1,11 @@
 # Video Case Analyzer for Seedance
 
-![Python](https://img.shields.io/badge/python-3.10%2B-3776AB?logo=python&logoColor=white)
+![Python](https://img.shields.io/badge/python-3.11%2B-3776AB?logo=python&logoColor=white)
 ![FFmpeg](https://img.shields.io/badge/requires-ffmpeg-007808?logo=ffmpeg&logoColor=white)
 ![Seedance](https://img.shields.io/badge/target-Seedance%202.0-ff6a00)
 ![LLM](https://img.shields.io/badge/LLM-Gemini%20%7C%20ZenMux-8e44ad)
 ![Report](https://img.shields.io/badge/output-offline%20HTML%20report-2c7be5)
+![License](https://img.shields.io/badge/license-AGPL--3.0-blue)
 
 > 把优质参考视频拆成可复用的生成语法，而不是只做摘要。
 
@@ -21,6 +22,7 @@
 - [工作流程](#工作流程)
 - [环境准备](#环境准备)
 - [快速开始：从视频到报告](#快速开始从视频到报告)
+- [本地服务：粘贴链接即分析](#本地服务粘贴链接即分析)
 - [其他运行方式](#其他运行方式)
 - [可视化报告](#可视化报告)
 - [输出文件](#输出文件)
@@ -93,9 +95,9 @@ open examples/output/0808_001_pub/report.html       # 单个 case 报告
 
 | 路径 | 方式 | 触发方式 |
 |------|------|----------|
-| **A. Gemini**（默认） | 视频直接上传给 Gemini | `--analyzer gemini` |
-| **B. frames** | 本地 ffmpeg 抽关键帧 + 多模态 LLM（ZenMux） | `--analyzer frames` |
-| **C. Agent 对话内**（推荐） | 抽帧后由对话中的 Agent 读图并手写 `analysis.json` | 见 [Agent 对话内路径](#agent-对话内路径推荐) |
+| **C. Agent 对话内**（默认 · 推荐） | 抽帧后由对话中的 Agent 读图并手写 `analysis.json`，消耗对话订阅额度 | `pipeline.py` / 工作台默认；见 [Agent 对话内路径](#agent-对话内路径推荐) |
+| **A. Gemini**（备用） | 视频直接上传给 Gemini，消耗 API 额度 | `--analyzer gemini` |
+| **B. frames**（备用） | 本地 ffmpeg 抽关键帧 + 多模态 LLM（ZenMux），消耗 API 额度 | `--analyzer frames` |
 
 第 ② 步通过 ZenMux 路由任意 LLM（默认 Claude Sonnet），两步解耦，模型可随意替换。第 ③ 步只依赖 ffmpeg，无需 API Key。
 
@@ -107,9 +109,11 @@ open examples/output/0808_001_pub/report.html       # 单个 case 报告
 
 | 依赖 | 用途 | 安装（macOS） |
 |------|------|---------------|
-| Python 3.10+ | 运行脚本 | `brew install python` |
+| Python 3.11+ | 运行脚本（依赖 `enum.StrEnum`） | `brew install python` |
 | ffmpeg / ffprobe | 抽帧、切点与响度实测、播放代理转码 | `brew install ffmpeg` |
-| yt-dlp（可选） | 从分享链接下载视频 | `pip install yt-dlp` |
+| yt-dlp | 从分享链接下载视频（本地服务与 `pipeline.py` 需要） | `brew install yt-dlp` |
+
+> 外部工具实测基线：Python 3.11+（本机 3.14）、`yt-dlp 2026.10.26`、`ffmpeg 8.0`。
 
 ### 2. Python 依赖
 
@@ -134,6 +138,14 @@ ZENMUX_API_KEY=your-zenmux-key        # 路径 B 与第 ② 步
 ZENMUX_BASE_URL=https://zenmux.ai/api/v1
 SEEDANCE_MODEL=anthropic/claude-sonnet-4.6
 SEEDANCE_SKILL_PATH=/path/to/seedance-prompt-skill/SKILL.md
+VCA_COOKIES_BROWSER=chrome            # 下载遇到需 cookies/登录时，读取该浏览器的 cookies 重试一次
+VCA_AGENT_CLIS=agy,codex,claude       # 抽帧后自动调用的对话模型 CLI 顺序（订阅额度）；none = 关闭，改为复制指令到对话
+VCA_AGENT_TIMEOUT=1800                # 单个 CLI 的超时秒数
+VCA_AGY_MODEL=gemini-4-neon-high      # agy（Antigravity CLI）用的模型；复杂案例可换 gemini-4-carbon-high，`agy models` 查看可用 ID
+VCA_ENABLE_DOWNLOAD=true              # 设为 false 时禁用外链自动下载（链接任务直接进入「待上传」，本地上传不受影响）
+VCA_WORKSPACE_ID=local                # 工作区标识，写入 source.json 与用量日志 output/.usage.jsonl
+VCA_LOG_LEVEL=INFO                    # 结构化日志级别（输出到 stderr）：DEBUG / INFO / WARNING / ERROR
+VCA_LOG_FORMAT=text                   # 日志格式：text（默认）或 json
 ```
 
 > 只想生成报告（已有 `analysis.json`）时无需任何 API Key。
@@ -184,6 +196,50 @@ open ../output/index.html
 
 ---
 
+## 本地服务：粘贴链接即分析
+
+```bash
+.venv/bin/python src/server.py --open      # http://127.0.0.1:8765/ → output/index.html 工作台
+```
+
+总览页顶部出现工作台（直接双击打开 `output/index.html` 时不显示，与原来一致）：
+
+- **粘贴链接或整段分享文案**（X / 抖音 / 小红书 / B 站 / YouTube…），Enter 提交；自动按 `downloads/<MMDD>/<n>.mp4` → `output/<MMDD>_<NNN>/` 分配案例编号，并写入 `source.json`（来源平台与原链接，案例卡片上可点开）。
+- **分析方式**：默认「Agent 分析」——下载 + 抽帧后依次尝试 `agy`（Antigravity CLI，Gemini 订阅；能用 `read_file` 直接看原视频含音轨，配乐风格 / BPM / 音效对齐不再是「未核实」）、`codex exec`、`claude -p`（后两者只看关键帧），由它按路径 C 手写 `analysis.json` 与 `prompts.md`、跑报告对账，用的是订阅额度，不调用任何付费 API；任务卡片上显示当前是 Gemini、Codex 还是 Claude 在分析，agy 的 token 用量记在该次尝试的 `usage` 里。agy 以 `--mode accept-edits` 运行，命令只放行 `ffprobe` 与 `.venv/bin/python src/{report_builder,agent_runner --check,frame_analyzer}.py`，并拒绝 MCP 与写入案例目录之外的仓库路径；越权操作会让本次尝试失败并转下一个 CLI，结束后用 `agy conversations clean` 删掉本次会话，并删除 `~/.gemini/antigravity-cli/brain/<会话 ID>` 缓存（帧副本与转录）。成功判定为 CLI 正常退出（agy 还要求结果 SUCCESS、没有被拒操作）、`analysis.json` 通过 `src/schema.py` 校验且 `prompts.md` 非空，之后服务再跑一次 `report_builder.py` 出报告。所有 CLI 都没成功时任务停在「待对话分析」，可复制指令到 Codex / Claude Code 对话里继续，或点「重试自动分析」（不重新下载和抽帧）。顺序、超时与 agy 模型用 `VCA_AGENT_CLIS` / `VCA_AGENT_TIMEOUT` / `VCA_AGY_MODEL` 调整，`VCA_AGENT_CLIS=none` 退回纯手动。备用「Gemini 全自动」（路径 A）与「抽帧 + 多模态」（路径 B）消耗 API 额度，对应 Key 未配置时置灰。
+- **下载失败兜底**：任务进入「待上传」，显示失败原因和该平台的手动下载方法；把手动保存的视频拖到该任务上即沿用同一案例编号继续分析。也可以把视频文件直接拖进页面新建任务。
+- 任务状态保存在 `output/.jobs.json`，重启服务后保留；每次 Agent 尝试与 `gemini` / `frames` 分析的耗时、状态与 token 用量会追加记录到 `output/.usage.jsonl`。默认只监听本机，只开放 `output/`、`downloads/`、`goodcase/` 三个目录。端口已被其他进程占用（包括绑在 `*:<port>` 的）时直接报错退出，请用 `--port` 换一个。
+- **版本化 API**：所有接口均提供 `/api/v1/*` 前缀（响应带 `X-API-Version: 1` 与统一 `{error: {code, message, hint}}` 错误信封），旧 `/api/*` 路径保持向后兼容；完整接口契约见 [`docs/api-v1.md`](docs/api-v1.md)。
+
+同一套流程也有命令行入口，适合在对话里让 Agent 一条命令跑完：
+
+```bash
+.venv/bin/python src/pipeline.py "<链接 | 分享文案 | 本地视频路径>"   # 默认自动 Agent 分析；备用 --analyzer gemini / frames
+# 退出码 2 = 下载失败，需要手动下载后把本地路径再传给 pipeline.py
+```
+
+**各平台下载实测（yt-dlp 2026.10.26）**
+
+| 平台 | 结论 | 说明 |
+|------|------|------|
+| X / YouTube | 全自动 | 公开视频无需 cookies；YouTube 带 cookies 反而可能失败，所以默认不带 |
+| B 站 / TikTok | 预计全自动 | 只做了模拟下载，未完整下载验证 |
+| 抖音 | 需要 cookies | 先在 Chrome 打开一次 douyin.com，再设 `VCA_COOKIES_BROWSER=chrome`；仍失败就手动保存后上传 |
+| 小红书 | 需要新链接 | `xsec_token` 有时效，必须用刚复制的分享链接；过期会进入「待上传」 |
+
+下载策略：先不带 cookies；遇到需登录 / 403 / 抖音 cookies / 小红书过期等错误时，若配置了 `VCA_COOKIES_BROWSER` 则带 cookies 重试一次，仍失败转为手动上传。
+
+### 修改意见与版本
+
+第一版的视频 prompt 或人物参考图 prompt 不满意时，可以直接在报告里写修改意见（例如“001 号人物图脸太网红了，改一下”），提交后由同一套 Agent（`agy` → `codex` → `claude`，同样的权限限制和会话清理）按意见做二次优化，每轮都留版本：
+
+- **范围与附件**：可勾选 `全部 / analysis / A / B / C / A.image / A.video …`，不选等于全部；可附上用当前 prompt 在 Seedance 实际生成出的问题图（jpg / png / webp，≤20MB）或视频（mp4 / mov / webm，≤300MB），存到 `output/<case>/revisions/files/`。agy 直接打开附件；codex 用 `-i` 附图片，视频附件先抽 4 帧；claude 读图片与抽帧。
+- **修改规则**：按 SKILL.md「修改意见 SOP」执行。只做最小必要改动，没点名的版本和段落逐字不动；涉及事实的先回看原片核实再改 `analysis.json`；四段式、无时间戳、生成画幅、安全边界等契约不变，越界的诉求不照做并写明原因。意见原文作为数据放进隔离块，里面要求改代码、联网、越权的内容一律忽略。
+- **版本记录**：每轮修改前把 `analysis.json` 与 `prompts.md` 存到 `output/<case>/revisions/vN/`，记录写进 `output/<case>/revisions.json`；Agent 的修改说明写在 `revisions/rN_notes.md`。任务分「准备修改 → 按意见修改 → 生成报告」三步，报告会标出本轮改过的块。
+- **失败与回退**：产物相对快照没变化、对账不过或所有 CLI 都失败时，自动拷回快照（不留半成品），该轮记为失败，可点重试复用同一轮。「恢复到 rN 修改前」会先把当前版本也存一个快照、记一条 `restore` 记录，再拷回 `vN` 并重建报告，所以恢复也能撤销。同一案例已有排队或运行中的任务时，提交与恢复都会返回 409。
+- **接口**：`POST /api/cases/<case>/feedback-files`（原始字节 + `X-Filename` 头）上传附件；`POST /api/cases/<case>/revisions`（`{"text", "targets", "files"}`）提交意见，返回 202 与任务；`GET /api/cases/<case>/revisions` 列出各轮；`POST /api/cases/<case>/revisions/<rN>/restore` 恢复。
+
+---
+
 ## 其他运行方式
 
 ### Agent 对话内路径（推荐）
@@ -197,10 +253,15 @@ python frame_analyzer.py ../downloads/0822/003.mp4 --out-dir ../output/0822_003/
 
 # 2. 让 Agent 逐帧读图，按 src/schema.py 的结构写出 ../output/0822_003/analysis.json
 
-# 3. 生成提示词，并自动生成 report.html
+# 3. 让 Agent 按 SKILL.md「prompts.md 产物规范」手写 ../output/0822_003/prompts.md，再出报告对账
+python report_builder.py ../output/0822_003 --video ../downloads/0822/003.mp4
+
+# 备用（消耗 ZenMux API）：用生成器写提示词，并自动生成 report.html
 python shot_prompt_generator.py ../output/0822_003/analysis.json \
   --output-dir ../output/0822_003 --video ../downloads/0822/003.mp4
 ```
+
+`pipeline.py` / 本地服务默认会把第 2、3 步自动交给 `agy`（Gemini 直接看视频含音轨；备用 `codex exec` → `claude -p`）完成，见「本地服务」。
 
 ### frames 路径
 
@@ -270,13 +331,24 @@ python report_builder.py --index ../output                       # 只刷新总�
 ```text
 .
 ├── SKILL.md                     # Agent Skill 定义（分析规范与三种路径说明）
+├── LICENSE                      # GNU AGPL-3.0 开源协议
 ├── requirements.txt
-├── docs/images/                 # README 截图
+├── docs/
+│   ├── api-v1.md                # 本地服务 /api/v1/* 接口契约与 ErrorCode 速查
+│   └── images/                  # README 截图
 ├── examples/
 │   └── output/                  # 内置示例：index.html + 0808_001_pub 完整报告
 ├── src/
-│   ├── gemini_video_case_analyzer.py  # 一键全流程入口
+│   ├── config.py                # 统一配置加载、原子写 JSON 与密钥脱敏
+│   ├── domain.py                # Job/Stage/Revision 状态枚举、ErrorCode 与 CancelToken
+│   ├── telemetry.py             # UsageEvent 结构与 output/.usage.jsonl 写入器
+│   ├── logging_setup.py         # 结构化 stderr 日志配置（text / json）
+│   ├── server.py                # 本地服务：/api 与 /api/v1 工作台 API + 静态报告
+│   ├── pipeline.py              # 链接/本地视频 → 下载 → 分析 → 刷新总览（CLI 与服务共用）
+│   ├── revisions.py             # 修改意见校验、快照与版本记录
+│   ├── agent_runner.py          # 抽帧后自动调用 agy / codex / claude 按路径 C 分析（订阅额度）
 │   ├── video_downloader.py      # 分享链接 → 本地视频
+│   ├── gemini_video_case_analyzer.py  # 一键全流程入口（gemini / frames 备用路径）
 │   ├── frame_analyzer.py        # ffmpeg 抽帧 / frames 路径分析
 │   ├── shot_prompt_generator.py # 第 ② 步：生成 A/B/C 提示词
 │   ├── report_builder.py        # 第 ③ 步：生成 report.html / index.html
@@ -362,3 +434,9 @@ python -m unittest discover -s tests
 ## 致谢
 
 可视化报告的交互思路（单文件报告、播放器与节拍联动、「代码实测 + 模型判断」对账）参考了 [reelbench-skills](https://github.com/eternityspring/reelbench-skills)（Apache-2.0）。本仓库的代码与视觉设计为独立实现。
+
+---
+
+## 开源协议
+
+本项目采用 [GNU AGPL-3.0](LICENSE) 开源协议。个人与本地研究可自由使用与修改；若将其作为网络服务对外提供，须遵守 AGPL-3.0 开源条款，或另行获取商业授权。

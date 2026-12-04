@@ -19,6 +19,7 @@
     <nav class="toc" id="toc"></nav>
     <div class="top-actions">
       <span class="check-pill" id="checkPill"></span>
+      <button class="btn rv-entry" id="btnRevise" data-rv="all" title="对这个案例提修改意见，自动二次优化">提修改</button>
       <button class="btn ghost" id="btnTheme" title="切换明暗 (T)">◑</button>
       <button class="btn ghost" id="btnKeys" title="快捷键 (?)">⌘</button>
       <button class="btn" id="btnExport" title="导出 analysis + 实测数据">导出 JSON</button>
@@ -114,6 +115,9 @@
 </div>
 
 <div class="toast" id="toast" hidden></div>
+
+<aside class="rv-drawer" id="rv" role="dialog" aria-modal="false" aria-labelledby="rvTitle" hidden></aside>
+<div class="rv-diff" id="rvDiff" role="dialog" aria-modal="true" aria-labelledby="rvDiffTitle" hidden></div>
 
 <script id="doc" type="application/json">{{DOC}}</script>
 <script>

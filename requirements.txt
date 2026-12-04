@@ -1,4 +1,4 @@
-jsonschema>=4.0.0
-google-genai>=1.0.0
-openai>=1.0.0
-python-dotenv>=1.0.0
+jsonschema>=4.20,<5
+google-genai>=1.0,<2
+openai>=1.50,<3
+python-dotenv>=1.0,<2

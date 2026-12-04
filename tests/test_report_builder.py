@@ -7,27 +7,34 @@ camera-claim classification and the reconciliation checks.
 """
 
 import json
+import re
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).parent.parent / "src"))
 
+import report_builder  # noqa: E402
 from report_builder import (  # noqa: E402
     PARAMS,
     _inline_json,
+    _probe_dims,
     aspect_of,
     build_segments,
     build_shots,
     camera_claim,
+    case_summary,
     detect_onsets,
     find_prompt_timestamps,
+    guess_video,
     median_in,
     parse_legacy_prompts,
     parse_prompts_md,
     ratio_of,
     render_html,
+    resolve_case_status,
     run_checks,
     sync_rate,
 )
@@ -272,6 +279,204 @@ class TestRender(unittest.TestCase):
             self.assertTrue(path.exists())
             self.assertIsNone(doc["measure"])
             self.assertEqual(len(doc["segments"]), 2)
+
+    def test_build_index_reads_source(self):
+        from report_builder import build_index
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "output"
+            for name in ("1129_001", "1129_002"):
+                (root / name).mkdir(parents=True)
+                (root / name / "analysis.json").write_text(json.dumps(make_analysis()), encoding="utf-8")
+            (root / "1129_001" / "source.json").write_text(json.dumps({
+                "input": "复制打开抖音 https://v.douyin.com/abc/", "url": "https://www.douyin.com/video/1",
+                "platform": "douyin", "title": "t", "uploader": "u", "duration": 9.5,
+                "strategy": "yt-dlp", "origin": "download", "video": "downloads/1129/1.mp4",
+                "created_at": "2026-11-29T10:00:00",
+            }), encoding="utf-8")
+            (root / "1129_002" / "source.json").write_text("{broken", encoding="utf-8")
+            (root / "1129_003").mkdir()
+            (root / "1129_003" / "analysis.json").write_text(json.dumps(make_analysis()), encoding="utf-8")
+            (root / "1129_003" / "source.json").write_text(json.dumps({
+                "url": "", "platform": "other", "uploader": "", "origin": "upload",
+            }), encoding="utf-8")
+            page = build_index(root).read_text(encoding="utf-8")
+            m = re.search(r'<script id="cases" type="application/json">(.*?)</script>', page, re.S)
+            data = json.loads(m.group(1))
+            self.assertEqual(data["schema"], 1)
+            cases = {c["id"]: c for c in data["cases"]}
+            self.assertEqual(cases["1129_001"]["source"], {
+                "platform": "douyin", "url": "https://www.douyin.com/video/1",
+                "uploader": "u", "origin": "download",
+            })
+            self.assertEqual(cases["1129_001"]["platform"], "douyin")
+            self.assertIsNone(cases["1129_002"]["source"])
+            self.assertEqual(cases["1129_002"]["platform"], "")
+            self.assertEqual(cases["1129_003"]["platform"], "upload")
+            self.assertTrue(cases["1129_001"]["date"].endswith("-11-29"))
+
+    def test_batch_date_takes_year_from_file_time(self):
+        from datetime import datetime
+        from report_builder import _batch_date
+        jan = datetime(2027, 1, 5, 12).timestamp()
+        self.assertEqual(_batch_date("1230", jan), "2026-12-30")
+        self.assertEqual(_batch_date("0105", jan), "2027-01-05")
+        self.assertEqual(_batch_date("1399", jan), "2027-01-05")
+
+
+PROMPTS_MD = (
+    "# Case · A/B/C\n\n## 版本 A · one\n### 人物参考图 Prompt\nimg A\n### 视频 Prompt\nvid A\n"
+    "## 版本 B · two\n### 人物参考图 Prompt\n{b_image}\n### 视频 Prompt\nvid B\n"
+)
+
+
+class TestRevisions(unittest.TestCase):
+    def make_case(self, root: Path, name="1129_001") -> Path:
+        case = root / name
+        case.mkdir(parents=True)
+        (case / "analysis.json").write_text(json.dumps(make_analysis()), encoding="utf-8")
+        (case / "prompts.md").write_text(PROMPTS_MD.format(b_image="img B 网红脸"), encoding="utf-8")
+        return case
+
+    def snapshot(self, case: Path, n: int, b_image: str, analysis: dict | None = None) -> str:
+        folder = case / "revisions" / f"v{n}"
+        folder.mkdir(parents=True)
+        (folder / "prompts.md").write_text(PROMPTS_MD.format(b_image=b_image), encoding="utf-8")
+        (folder / "analysis.json").write_text(json.dumps(analysis or make_analysis()), encoding="utf-8")
+        return f"revisions/v{n}/"
+
+    def write_revisions(self, case: Path, revisions: list[dict]) -> None:
+        (case / "revisions.json").write_text(json.dumps({"schema": 1, "revisions": revisions}), encoding="utf-8")
+
+    def test_build_report_marks_changed_blocks_only(self):
+        from report_builder import build_report
+        with tempfile.TemporaryDirectory() as tmp:
+            case = self.make_case(Path(tmp))
+            old_analysis = make_analysis(summary={"one_sentence": "旧的一句话"})
+            self.write_revisions(case, [
+                {"id": "r1", "n": 1, "kind": "feedback", "status": "done", "text": "B 人物图太网红",
+                 "targets": ["B.image"], "snapshot": self.snapshot(case, 1, "img B 网红脸 v0", old_analysis),
+                 "created_at": "2026-12-03T10:00:00+08:00"},
+                {"id": "r2", "n": 2, "kind": "feedback", "status": "failed", "text": "<b>x</b>",
+                 "targets": ["A"], "snapshot": self.snapshot(case, 2, "img B 网红脸"),
+                 "created_at": "2026-12-03T11:00:00+08:00"},
+                {"id": "r3", "n": 3, "kind": "feedback", "status": "queued", "text": "排队", "targets": [],
+                 "snapshot": "../../etc/", "created_at": "2026-12-03T12:00:00+08:00"},
+            ])
+            _, doc = build_report(case)
+            self.assertEqual([r["id"] for r in doc["revisions"]], ["r1", "r2", "r3"])
+            self.assertEqual(doc["analysis_revised"], "r1")
+            marks = {(v["title"][:4], b["title"]): b.get("revised") for v in doc["prompts"]["versions"]
+                     for b in v["blocks"]}
+            self.assertEqual(marks[("版本 B", "人物参考图 Prompt")], "r1")
+            self.assertIsNone(marks[("版本 A", "人物参考图 Prompt")])
+            self.assertIsNone(marks[("版本 B", "视频 Prompt")])
+            page = (case / "report.html").read_text(encoding="utf-8")
+            self.assertNotIn("<b>x</b>", page)
+
+    def test_mark_revisions_ignores_snapshots_outside_case(self):
+        from report_builder import load_prompts, mark_revisions
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            case = self.make_case(root)
+            outside = root / "evil"
+            outside.mkdir()
+            (outside / "prompts.md").write_text(PROMPTS_MD.format(b_image="other"), encoding="utf-8")
+            prompts = load_prompts(case)
+            rev = mark_revisions(case, prompts, [
+                {"id": "r1", "n": 1, "status": "done", "snapshot": "../evil/"},
+                {"id": "r2", "n": 2, "status": "done", "snapshot": ""},
+            ])
+            self.assertEqual(rev, "")
+            self.assertFalse(any(b.get("revised") for v in prompts["versions"] for b in v["blocks"]))
+
+    def test_build_index_counts_applied_revisions(self):
+        from report_builder import build_index
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "output"
+            case = self.make_case(root)
+            self.make_case(root, "1129_002")
+            (root / "1129_003").mkdir()
+            (root / "1129_003" / "analysis.json").write_text(json.dumps(make_analysis()), encoding="utf-8")
+            (root / "1129_003" / "revisions.json").write_text("{broken", encoding="utf-8")
+            self.write_revisions(case, [
+                {"id": "r1", "n": 1, "kind": "feedback", "status": "done", "created_at": "2026-12-03T10:00:00+08:00"},
+                {"id": "r2", "n": 2, "kind": "feedback", "status": "failed", "created_at": "2026-12-03T11:00:00+08:00"},
+                {"id": "r3", "n": 3, "kind": "restore", "status": "done", "created_at": "2026-12-03T12:30:00+08:00"},
+                {"id": "r4", "n": 4, "kind": "feedback", "status": "queued", "created_at": "2026-12-03T13:00:00+08:00"},
+            ])
+            page = build_index(root).read_text(encoding="utf-8")
+            data = json.loads(re.search(r'<script id="cases" type="application/json">(.*?)</script>', page, re.S).group(1))
+            cases = {c["id"]: c for c in data["cases"]}
+            self.assertEqual(cases["1129_001"]["revisions"], 2)
+            self.assertEqual(cases["1129_001"]["last_revision_at"], "2026-12-03 12:30")
+            for other in ("1129_002", "1129_003"):
+                self.assertEqual(cases[other]["revisions"], 0)
+                self.assertEqual(cases[other]["last_revision_at"], "")
+
+
+class TestCaseStatusAndVideoDiscovery(unittest.TestCase):
+    def test_resolve_case_status_priority_and_invalid_values(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            case_pub = root / "0901_001_pub"
+            case_pub.mkdir()
+
+            # case.json overrides meta.status and dir suffix (including explicit "")
+            (case_pub / "case.json").write_text(json.dumps({"status": "del"}), encoding="utf-8")
+            self.assertEqual(resolve_case_status(case_pub, {"meta": {"status": "pub"}}), "del")
+
+            (case_pub / "case.json").write_text(json.dumps({"status": ""}), encoding="utf-8")
+            self.assertEqual(resolve_case_status(case_pub, {"meta": {"status": "pub"}}), "")
+
+            # invalid case.json status or broken JSON falls through to meta.status
+            (case_pub / "case.json").write_text(json.dumps({"status": "archived"}), encoding="utf-8")
+            self.assertEqual(resolve_case_status(case_pub, {"meta": {"status": "del"}}), "del")
+
+            (case_pub / "case.json").write_text("{broken", encoding="utf-8")
+            self.assertEqual(resolve_case_status(case_pub, {"meta": {"status": ""}}), "")
+
+            # invalid meta.status falls through to legacy dir suffix
+            (case_pub / "case.json").unlink()
+            self.assertEqual(resolve_case_status(case_pub, {"meta": {"status": "invalid"}}), "pub")
+            self.assertEqual(resolve_case_status(case_pub, {"meta": {"status": 123}}), "pub")
+
+            # legacy _del suffix and plain dir fallback
+            case_del = root / "0901_002_del"
+            case_del.mkdir()
+            self.assertEqual(resolve_case_status(case_del, {"meta": {}}), "del")
+
+            case_plain = root / "0901_003"
+            case_plain.mkdir()
+            self.assertEqual(resolve_case_status(case_plain, {"meta": {"status": "nope"}}), "")
+
+    def test_case_summary_uses_resolve_case_status(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            output_root = Path(tmp) / "output"
+            case = output_root / "0901_001_pub"
+            case.mkdir(parents=True)
+            (case / "analysis.json").write_text(json.dumps(make_analysis()), encoding="utf-8")
+            (case / "case.json").write_text(json.dumps({"status": "del"}), encoding="utf-8")
+            summary = case_summary(case, output_root)
+            self.assertIsNotNone(summary)
+            self.assertEqual(summary["status"], "del")
+
+    def test_guess_video_recognizes_m4v(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            case_dir = root / "output" / "0912_007"
+            case_dir.mkdir(parents=True)
+            video = root / "downloads" / "0912" / "007.m4v"
+            video.parent.mkdir(parents=True)
+            video.write_bytes(b"fake-m4v")
+            with mock.patch.object(report_builder, "PROJECT_ROOT", root):
+                found = guess_video(case_dir, {"meta": {}})
+            self.assertEqual(found, video)
+
+    def test_probe_dims_reuses_probe_and_handles_errors(self):
+        with mock.patch.object(report_builder, "probe", return_value={"duration": 12.34, "aspect": "9:16"}):
+            self.assertEqual(_probe_dims(Path("sample.mp4")), {"duration": 12.3, "aspect": "9:16"})
+        with mock.patch.object(report_builder, "probe", side_effect=RuntimeError("ffprobe failed")):
+            self.assertEqual(_probe_dims(Path("broken.mp4")), {})
 
 
 if __name__ == "__main__":

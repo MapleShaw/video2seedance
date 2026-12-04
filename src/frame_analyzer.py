@@ -22,18 +22,14 @@ import sys
 import tempfile
 from pathlib import Path
 
-# 自动加载项目根目录 .env
-try:
-    from dotenv import load_dotenv
-    load_dotenv(Path(__file__).parent.parent / ".env")
-except ImportError:
-    pass
+from config import DEFAULT_ZENMUX_BASE_URL, load_config, load_env
 
-import os
+load_env()
 
-DEFAULT_BASE_URL = "https://zenmux.ai/api/v1"
+DEFAULT_BASE_URL = DEFAULT_ZENMUX_BASE_URL
 # 默认用支持 vision 的模型；可通过 --vision-model 切换（gpt/claude/gemini 均可）
 DEFAULT_VISION_MODEL = "anthropic/claude-sonnet-4.6"
+DEFAULT_MODEL = DEFAULT_VISION_MODEL
 
 
 def get_video_duration(video_path: str) -> float:
@@ -121,11 +117,12 @@ def analyze_video_via_frames(video_path, system_prompt, user_prompt,
         print("❌ 需要安装 openai: pip install openai", file=sys.stderr)
         sys.exit(1)
 
-    _api_key = api_key or os.environ.get("ZENMUX_API_KEY")
+    model_api = load_config().model_api
+    _api_key = api_key or model_api.zenmux_api_key
     if not _api_key:
         raise RuntimeError("请设置环境变量 ZENMUX_API_KEY")
-    _base_url = base_url or os.environ.get("ZENMUX_BASE_URL", DEFAULT_BASE_URL)
-    _model = model or os.environ.get("VISION_MODEL", DEFAULT_VISION_MODEL)
+    _base_url = base_url or model_api.zenmux_base_url
+    _model = model or model_api.vision_model
 
     tmp_dir = Path(tempfile.mkdtemp(prefix="frames_"))
     try:

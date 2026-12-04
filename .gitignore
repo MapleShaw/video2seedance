@@ -4,6 +4,12 @@ __pycache__/
 .venv/
 .DS_Store
 .cache/
+.claude/settings.local.json
+*.part
+*.tmp
+.ruff_cache/
+.pytest_cache/
+.coverage
 
 # 生成产物、案例与视频资源（不提交）
 /output/
